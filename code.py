@@ -19,23 +19,37 @@ from adafruit_display_shapes.rect import Rect  # Required for our filled-graph d
 
 # Try to import httpserver, but make it optional
 try:
-    from adafruit_httpserver import Server, Request, Response
+    from adafruit_httpserver import (
+        Server, Request, Response,
+        BAD_REQUEST_400, NOT_FOUND_404, SERVICE_UNAVAILABLE_503,
+    )
     HTTPSERVER_AVAILABLE = True
 except ImportError:
     HTTPSERVER_AVAILABLE = False
     print("Warning: adafruit_httpserver not available. Web GUI will be disabled.")
 
 # ========= Global Configuration and Variables =========
-fetch_interval = 360         # Fetch new data every 6 minutes (360 seconds)
+fetch_interval = 480         # Fetch new prices every 8 minutes (480 seconds)
 DATA_RANGE_DAYS = 30         # Historical data range in days
 GRAPH_HEIGHT = 32            # Graph vertical scaling (32 pixels high)
 HIST_UPDATE_INTERVAL = 3600  # Only update historical data every hour (3600 seconds)
+HIST_RETRY_DELAY = 300       # After a failed history download, wait 5 minutes before retrying
+FETCH_RETRY_DELAY = 60       # After a failed price fetch, retry after 1 minute (not every loop)
+RATE_LIMIT_RETRIES = 2       # How many times to retry a request that got HTTP 429
+RATE_LIMIT_WAIT = 30         # Seconds to wait after the first 429 (doubles on the next one)
+RATE_LIMIT_MAX_WAIT = 60     # Never wait longer than this for a single retry
+MIN_REFRESH_INTERVAL = 60    # Dashboard "Refresh" won't refetch more often than this (CoinGecko rate limits)
 
 # Global caches and states
 latest_prices = {}           # Holds current prices (and change) for each coin
 latest_history = {}          # Holds historical data per coin
 last_displayed_graphs = {}   # Cache for display groups per coin
-last_fetched_time = 0
+last_fetched_time = -fetch_interval  # makes the first loop fetch immediately
+last_price_fetch_ok = None   # monotonic time of the last successful price fetch
+fetch_count = 0              # bumps after every price fetch attempt; the dashboard watches it
+fetch_ok = False             # whether the most recent price fetch worked
+refresh_requested = False    # set by the dashboard's Refresh button
+last_shown_sym = None        # coin most recently shown on the panel
 hist_last_updated = {}       # Records when historical data was last updated per coin
 pool = None                  # Socket pool (created after WiFi connects)
 requests = None              # HTTP requests session (created after WiFi connects)
@@ -113,6 +127,23 @@ def get_html_dashboard():
 # ========= Web Server Setup =========
 web_server = None
 
+COIN_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-._"
+
+def is_valid_symbol(symbol):
+    """Symbols are shown on the matrix and saved to coin_config.txt, so keep them simple."""
+    return 0 < len(symbol) <= 10 and all(c.isalpha() or c.isdigit() for c in symbol)
+
+def is_valid_coin_id(coin_id):
+    """CoinGecko IDs look like 'bitcoin' or 'matic-network'. Rejecting other
+    characters stops commas or spaces from breaking the API URL or config file."""
+    return 0 < len(coin_id) <= 60 and all(c in COIN_ID_CHARS for c in coin_id)
+
+def json_error(request, message, status):
+    """Return a JSON error. 'status' is an adafruit_httpserver Status such as
+    BAD_REQUEST_400 (Response takes status=, not status_code=)."""
+    response_json = json.dumps({"status": "error", "message": message})
+    return Response(request, response_json, content_type='application/json', status=status)
+
 def setup_web_server():
     global web_server
     if not HTTPSERVER_AVAILABLE:
@@ -144,20 +175,38 @@ def setup_web_server():
             try:
                 body = request.body.decode("utf-8")
                 data = json.loads(body)
-                symbol = data.get("symbol", "").upper()
-                coin_id = data.get("id", "").lower()
-                
-                if symbol and coin_id:
-                    CRYPTO_SYMBOLS[symbol] = coin_id
-                    save_coin_config()
-                    response_json = json.dumps({"status": "success", "message": f"Added {symbol}"})
-                    return Response(request, response_json, content_type='application/json')
-                else:
-                    response_json = json.dumps({'status': 'error', 'message': 'Missing symbol or id'})
-                    return Response(request, response_json, content_type='application/json', status_code=400)
+                symbol = str(data.get("symbol", "")).strip().upper()
+                coin_id = str(data.get("id", "")).strip().lower()
+
+                if not symbol or not coin_id:
+                    return json_error(request, "Missing symbol or id", BAD_REQUEST_400)
+                if not is_valid_symbol(symbol):
+                    return json_error(request, "Symbol must be 1-10 letters or digits", BAD_REQUEST_400)
+                if not is_valid_coin_id(coin_id):
+                    return json_error(request, "ID may only contain a-z, 0-9, '-', '.' or '_'", BAD_REQUEST_400)
+
+                # Ask CoinGecko whether the ID exists; this also gives us a
+                # price so the coin can show up without waiting for the next fetch
+                price_info = fetch_single_price(coin_id)
+                if isinstance(price_info, str):
+                    return json_error(request, price_info, SERVICE_UNAVAILABLE_503)
+                if not price_info:
+                    return json_error(request, f"'{coin_id}' is not a CoinGecko ID", NOT_FOUND_404)
+
+                if CRYPTO_SYMBOLS.get(symbol) != coin_id:
+                    # New coin, or the symbol now points at a different ID:
+                    # drop anything cached under the old ID
+                    for cache in (latest_history, hist_last_updated, last_displayed_graphs):
+                        cache.pop(symbol, None)
+                CRYPTO_SYMBOLS[symbol] = coin_id
+                latest_prices[symbol] = price_info
+                message = f"Added {symbol}"
+                if not save_coin_config():
+                    message += SAVE_FAILED_NOTE
+                response_json = json.dumps({"status": "success", "message": message})
+                return Response(request, response_json, content_type='application/json')
             except Exception as e:
-                response_json = json.dumps({"status": "error", "message": str(e)})
-                return Response(request, response_json, content_type='application/json', status_code=400)
+                return json_error(request, str(e), BAD_REQUEST_400)
         
         @web_server.route("/api/coins/<coin>", methods=["DELETE"])
         def remove_coin(request, coin):
@@ -171,12 +220,14 @@ def setup_web_server():
                     del latest_history[symbol]
                 if symbol in last_displayed_graphs:
                     del last_displayed_graphs[symbol]
-                save_coin_config()
-                response_json = json.dumps({"status": "success", "message": f"Removed {symbol}"})
+                hist_last_updated.pop(symbol, None)
+                message = f"Removed {symbol}"
+                if not save_coin_config():
+                    message += SAVE_FAILED_NOTE
+                response_json = json.dumps({"status": "success", "message": message})
                 return Response(request, response_json, content_type='application/json')
             else:
-                response_json = json.dumps({'status': 'error', 'message': f'{symbol} not found'})
-                return Response(request, response_json, content_type='application/json', status_code=404)
+                return json_error(request, f"{symbol} not found", NOT_FOUND_404)
         
         @web_server.route("/api/prices", methods=["GET"])
         def get_prices(request):
@@ -187,16 +238,92 @@ def setup_web_server():
                     "price": price_info.get("price", 0),
                     "change": price_info.get("change", 0)
                 }
-            response_json = json.dumps({"prices": prices_data})
+            response_json = json.dumps({
+                "prices": prices_data,
+                "fetch_count": fetch_count,
+                "fetch_ok": fetch_ok,
+                "refresh_pending": refresh_requested,
+            })
+            return Response(request, response_json, content_type='application/json')
+
+        @web_server.route("/api/refresh", methods=["POST"])
+        def request_refresh(request):
+            """Ask the main loop to fetch fresh prices as soon as possible."""
+            global refresh_requested
+            if requests is None:
+                return json_error(request, "No network connection", SERVICE_UNAVAILABLE_503)
+            if last_price_fetch_ok is not None:
+                age = time.monotonic() - last_price_fetch_ok
+                if age < MIN_REFRESH_INTERVAL:
+                    # Too soon: CoinGecko's free API rate-limits quickly
+                    response_json = json.dumps({
+                        "status": "success", "queued": False, "fetch_count": fetch_count,
+                        "message": f"Prices are only {int(age)} s old",
+                    })
+                    return Response(request, response_json, content_type='application/json')
+            refresh_requested = True
+            response_json = json.dumps({"status": "success", "queued": True, "fetch_count": fetch_count})
             return Response(request, response_json, content_type='application/json')
         
-        print("All routes registered, starting server...")
-        web_server.start(str(wifi.radio.ipv4_address), 80)
-        print(f"Web server started. Access at http://{wifi.radio.ipv4_address}")
+        print("All routes registered.")
         return True
     except Exception as e:
         print(f"Could not initialize web server: {e}")
+        web_server = None
         return False
+
+server_ip = None  # IP address the web server is currently listening on
+
+def start_web_server():
+    """
+    Start the web server on the current IP, or restart it if the IP changed
+    (e.g. after a WiFi reconnect handed out a new DHCP lease). The server
+    binds to one specific address, so it goes deaf if the IP moves.
+    """
+    global server_ip
+    if web_server is None:
+        return
+    current_ip = str(wifi.radio.ipv4_address)
+    if current_ip == server_ip:
+        return
+    try:
+        if server_ip is not None:
+            print(f"IP changed from {server_ip} to {current_ip}, restarting web server...")
+            try:
+                web_server.stop()
+            except Exception as e:
+                print(f"Web server stop failed (continuing): {e}")
+        web_server.start(current_ip, 80)
+        server_ip = current_ip
+        print(f"Web server started. Access at http://{current_ip}")
+    except Exception as e:
+        server_ip = None  # try again on the next check
+        print(f"Could not start web server: {e}")
+
+def poll_web_server():
+    """Handle any waiting dashboard request. Never lets a bad request crash the caller."""
+    if web_server is not None and server_ip is not None:
+        try:
+            web_server.poll()
+        except Exception as e:
+            print(f"Web server poll error: {e}")
+
+def wait_and_poll(seconds, stop_on_refresh=False):
+    """
+    Sleep for 'seconds' while keeping the web dashboard responsive.
+    With stop_on_refresh=True, return early if the dashboard asked for a refresh.
+    """
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        poll_web_server()
+        if stop_on_refresh and refresh_requested:
+            return
+        time.sleep(0.1)
+
+# CircuitPython can't write its own files while a computer has the
+# CIRCUITPY drive mounted over USB, so changes then last only until a restart
+SAVE_FAILED_NOTE = (", but it couldn't be saved (the board can't save while it's "
+                    "plugged into a computer), so it will be gone after a restart")
 
 def save_coin_config():
     """Save current coin configuration to coin_config.txt"""
@@ -211,39 +338,8 @@ def save_coin_config():
         return False
 
 
-display_message(["Connecting"], [24])
-print(f"System time at startup: {time.localtime()}")
-
-print("Scanning for available WiFi networks...")
-networks = wifi.radio.start_scanning_networks()
-available_networks = [network.ssid for network in networks]
-wifi.radio.stop_scanning_networks()
-print(f"Available networks: {available_networks}")
-
-print(f"Connecting to WiFi SSID: {ssid}")
-try:
-    wifi.radio.connect(ssid, password)
-    print("Connected to WiFi")
-    ip_address = wifi.radio.ipv4_address
-    print(f"IP address: {ip_address}")
-    ip_parts = str(ip_address).split(".")
-    display_message(["IP", f"{ip_parts[0]}.{ip_parts[1]}", f"{ip_parts[2]}.{ip_parts[3]}"], [8, 24, 40])
-    time.sleep(5)
-    
-    # Setup network pool and HTTP session
-    pool = socketpool.SocketPool(wifi.radio)
-    requests = adafruit_requests.Session(pool, ssl.create_default_context())
-    
-    # Setup web server
-    setup_web_server()
-except Exception as e:
-    print(f"Failed to connect to WiFi: {e}")
-    display_message(["Failed to", "connect to WiFi"], [16, 32])
-    time.sleep(5)
-
-display_message(["Loading"], [24])
-
 # ========= Network Context & Time Synchronization =========
+time_synced = False
 
 def synchronize_time():
     for attempt in range(3):
@@ -252,14 +348,13 @@ def synchronize_time():
             ntp = NTP(pool, server="time.google.com")
             rtc.RTC().datetime = ntp.datetime
             print(f"System time synchronized: {time.localtime()}")
-            return
+            return True
         except Exception as e:
             msg = f"NTP sync attempt {attempt+1} failed: {e}"
             print(msg)
             time.sleep(5)
     print("Failed to synchronize time after 3 attempts.")
-
-synchronize_time()
+    return False
 
 # ========= Extra Helper Functions =========
 def log_error(error_str):
@@ -274,7 +369,9 @@ def log_error(error_str):
 def verify_internet_connectivity():
     try:
         response = requests.get("http://1.1.1.1", timeout=5)
-        if response.status_code == 200:
+        status = response.status_code
+        response.close()  # free the socket; the board only has a few
+        if status == 200:
             print("Internet connectivity verified.")
             return True
     except Exception as e:
@@ -287,16 +384,45 @@ def log_signal_strength():
     except Exception as e:
         log_error(f"Error logging connection details: {e}")
 
-def monitor_wifi_connection():
-    try:
-        if not wifi.radio.ipv4_address or not verify_internet_connectivity():
-            print("WiFi or internet access lost. Reconnecting...")
+def ensure_network():
+    """
+    Make sure WiFi is up and everything that depends on it exists.
+    Safe to call every loop: each step only runs when it is still missing,
+    so a board that booted without WiFi recovers once the network returns.
+    Returns True when the network is usable.
+    """
+    global pool, requests, time_synced
+    if not wifi.radio.connected:
+        try:
+            print(f"Connecting to WiFi SSID: {ssid}")
             wifi.radio.connect(ssid, password)
-            print(f"Reconnected! IP address: {wifi.radio.ipv4_address}")
-        else:
+            print(f"Connected! IP address: {wifi.radio.ipv4_address}")
+        except Exception as e:
+            log_error(f"WiFi connect failed: {e}")
+            return False
+    if pool is None:
+        # Created once; the pool stays valid across reconnects
+        pool = socketpool.SocketPool(wifi.radio)
+        requests = adafruit_requests.Session(pool, ssl.create_default_context())
+    if web_server is None and HTTPSERVER_AVAILABLE:
+        setup_web_server()
+    start_web_server()  # no-op unless the server isn't running on the current IP
+    if not time_synced:
+        time_synced = synchronize_time()
+    return True
+
+def monitor_wifi_connection():
+    """Reconnect if WiFi or internet access was lost. Returns True if online."""
+    try:
+        if wifi.radio.connected and requests is not None and not verify_internet_connectivity():
+            print("Internet access lost. Reconnecting WiFi...")
+            wifi.radio.connect(ssid, password)
+        if ensure_network():
             print(f"WiFi is stable. IP: {wifi.radio.ipv4_address}")
+            return True
     except Exception as e:
         log_error(f"Error during WiFi monitoring: {e}")
+    return False
 
 # ========= Data Fetching Functions =========
 def smooth_data(data, window=5):
@@ -321,7 +447,45 @@ def set_history_range(days):
     DATA_RANGE_DAYS = days
     print(f"Historical data range set to {DATA_RANGE_DAYS} days.")
 
+def api_get_json(url):
+    """
+    GET a CoinGecko URL and return the parsed JSON.
+    On HTTP 429 (rate limited) it retries at most RATE_LIMIT_RETRIES times,
+    waiting longer each time and keeping the web dashboard responsive while
+    it waits. Raises an exception if the request still fails.
+    """
+    if requests is None:
+        raise Exception("No network")
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        response = requests.get(url, timeout=15)
+        try:
+            status = response.status_code
+            if status == 200:
+                return response.json()
+            retry_after = None
+            if status == 429:
+                try:
+                    retry_after = int(response.headers.get("retry-after", 0))
+                except Exception:
+                    pass
+        finally:
+            response.close()  # free the socket even on errors
+        if status != 429:
+            raise Exception(f"HTTP Error {status}")
+        if attempt == RATE_LIMIT_RETRIES:
+            break
+        wait = retry_after or RATE_LIMIT_WAIT * (attempt + 1)
+        wait = min(wait, RATE_LIMIT_MAX_WAIT)
+        print(f"Rate limited (HTTP 429). Waiting {wait} s before retry {attempt + 1}/{RATE_LIMIT_RETRIES}...")
+        wait_and_poll(wait)
+    raise Exception("Still rate limited (HTTP 429), giving up for now")
+
 def fetch_price_history(symbol):
+    """
+    Return the price history for a coin. Uses the cached copy if it is
+    less than an hour old. If the download fails, keeps the old graph and
+    waits HIST_RETRY_DELAY before trying again instead of retrying every cycle.
+    """
     global hist_last_updated, latest_history
     current_monotonic = time.monotonic()
     if symbol in hist_last_updated and (current_monotonic - hist_last_updated[symbol] < HIST_UPDATE_INTERVAL):
@@ -331,14 +495,7 @@ def fetch_price_history(symbol):
     try:
         coin_id = CRYPTO_SYMBOLS[symbol]
         url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=usd&days={DATA_RANGE_DAYS}"
-        response = requests.get(url)
-        if response.status_code == 429:
-            print(f"Rate limited (HTTP 429) while fetching price history for {symbol}. Pausing before retrying...")
-            time.sleep(30)
-            return fetch_price_history(symbol)
-        if response.status_code != 200:
-            raise Exception(f"HTTP Error {response.status_code}")
-        data = response.json()
+        data = api_get_json(url)
         prices = data.get("prices", [])
         print(f"Fetched {len(prices)} historical entries for {symbol}.")
         history = [(int(entry[0] / 1000), entry[1]) for entry in prices]
@@ -346,33 +503,73 @@ def fetch_price_history(symbol):
         return history
     except Exception as e:
         print(f"Error fetching price history for {symbol}: {e}")
-        return []
+        # Pretend it was fetched HIST_RETRY_DELAY ago-ish so we retry later, not every cycle
+        hist_last_updated[symbol] = current_monotonic - HIST_UPDATE_INTERVAL + HIST_RETRY_DELAY
+        return latest_history.get(symbol, [])
+
+def fetch_single_price(coin_id):
+    """
+    Look up one coin's price. Used to check a CoinGecko ID before adding it.
+    Returns {"price", "change"} if the ID exists, {} if CoinGecko doesn't
+    know it, or a string explaining why the lookup failed (no network,
+    CoinGecko rate limiting, etc.) so the dashboard can show the real reason.
+    """
+    if requests is None:
+        return "The board has no network connection right now"
+    try:
+        url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd&include_24hr_change=true"
+        response = requests.get(url, timeout=10)
+        try:
+            status = response.status_code
+            data = response.json() if status == 200 else None
+        finally:
+            response.close()
+        if status == 429:
+            print(f"Price lookup for {coin_id}: rate limited (HTTP 429)")
+            return "CoinGecko is limiting requests right now. Try again in a minute or two"
+        if status != 200:
+            print(f"Price lookup for {coin_id} failed: HTTP {status}")
+            return f"CoinGecko returned an error (HTTP {status}). Try again shortly"
+        if coin_id not in data or "usd" not in data[coin_id]:
+            return {}
+        return {
+            "price": float(data[coin_id]["usd"]),
+            "change": float(data[coin_id].get("usd_24h_change") or 0),
+        }
+    except Exception as e:
+        print(f"Price lookup for {coin_id} failed: {e}")
+        return f"Could not reach CoinGecko ({e})"
 
 def fetch_crypto_prices():
+    """
+    Fetch current prices for every tracked coin in one request.
+    Returns a dict of {symbol: {"price", "change"}}, or None if the request
+    failed, so the caller can keep showing the last good prices.
+    """
     print("Fetching current crypto prices from CoinGecko...")
     try:
-        ids = ",".join(CRYPTO_SYMBOLS.values())
+        coins = list(CRYPTO_SYMBOLS.items())  # snapshot; the dashboard may edit the list during a retry wait
+        if not coins:
+            return {}
+        ids = ",".join(coin_id for _, coin_id in coins)
         url = f"https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies=usd&include_24hr_change=true"
-        response = requests.get(url)
-        if response.status_code != 200:
-            raise Exception(f"HTTP Error {response.status_code}")
-        data = response.json()
+        data = api_get_json(url)
         prices = {}
-        for symbol, coin_id in CRYPTO_SYMBOLS.items():
-            if coin_id in data:
+        for symbol, coin_id in coins:
+            if coin_id in data and "usd" in data[coin_id]:
                 price_val = float(data[coin_id]["usd"])
-                change_val = float(data[coin_id].get("usd_24h_change", 0))
+                change_val = float(data[coin_id].get("usd_24h_change") or 0)
                 prices[symbol] = {"price": price_val, "change": change_val}
-                print(f"Fetched price for {symbol}: ${price_val:.2f}, change: {change_val:+.2f}%")
+                print(f"Fetched price for {symbol}: {format_price(price_val)}, change: {change_val:+.2f}%")
             else:
                 print(f"Skipping unknown coin: {coin_id}")
         return prices
     except Exception as e:
         print(f"Error fetching current prices: {e}")
-        return {}
+        return None
 
 # ========= Graph Drawing Functions =========
-def draw_price_history_graph(prices, symbol):
+def draw_price_history_graph(prices, symbol, graph_color=0x00FF00):
     """
     Draw a filled area graph in classic stock ticker style.
     For each x-coordinate from 0 to 63, interpolate a normalized price value
@@ -415,70 +612,220 @@ def draw_price_history_graph(prices, symbol):
             interp_val = smoothed_values[i] * (1 - frac) + smoothed_values[i + 1] * frac
         y = int(63 - (interp_val * GRAPH_HEIGHT))
         height = 63 - y + 1
-        r = Rect(x, y, 1, height, fill=0x00FF00)
+        r = Rect(x, y, 1, height, fill=graph_color)
         graph_group.append(r)
     print(f"Filled area graph for {symbol} drawn successfully.")
     return graph_group
 
 
+CHAR_WIDTH = 6        # terminalio.FONT is 6 px per character
+MAX_TEXT_CHARS = 64 // CHAR_WIDTH  # 10 characters fit across the matrix
+
+def format_price(price):
+    """
+    Format a USD price so it fits on the 64 px matrix (10 characters) and
+    still shows something meaningful for coins worth less than a cent.
+    The font never changes size; only the number of digits shown does.
+      97123.45  -> $97123.45     0.5123     -> $0.5123
+      0.001234  -> $0.001234     0.00001234 -> $0.0000123
+      0.00000012 -> $0.0000001   (cut to fit, 1 digit left)
+      0.000000001 -> <$0.000001  (too small to show any digit)
+    """
+    if price <= 0:
+        return "$0.00"
+    if price >= 1:
+        text = "$%.2f" % price
+        if len(text) > MAX_TEXT_CHARS:
+            text = "$%.0f" % price  # drop cents on very large prices
+        return text
+    # Count the zeros after the decimal point, then keep a few significant digits
+    zeros = 0
+    p = price
+    while p < 0.1 and zeros < 20:
+        p *= 10
+        zeros += 1
+    # Cut to fit: drop significant digits until the text fits the width
+    for sig_digits in (4, 3, 2, 1):
+        text = ("$%." + str(zeros + sig_digits) + "f") % price
+        if len(text) <= MAX_TEXT_CHARS:
+            return text
+    # Not even one digit fits, so say "less than" the smallest price that
+    # can be shown, e.g. <$0.000001 (showing $0.0000000 would look like zero)
+    return "<$0." + "0" * (MAX_TEXT_CHARS - 5) + "1"
+
+def format_change(change):
+    """24h change like '+1.2%'; drop the decimal for big moves so it stays short."""
+    if abs(change) >= 100:
+        return "%+.0f%%" % change
+    return "%+.1f%%" % change
+
 def update_display(symbol, current, history):
     print(f"Updating display for {symbol}...")
-    if symbol in last_displayed_graphs:
-        previous_history = last_displayed_graphs[symbol]["history"]
-        if previous_history == history:
-            print(f"No changes in data for {symbol}. Updating display focus.")
-            display.root_group = last_displayed_graphs[symbol]["group"]
-            return
-    graph_group = draw_price_history_graph(history, symbol)
-    if not graph_group:
-        print(f"Skipping display update for {symbol} due to missing graph.")
-        return
     price_val = current.get("price", 0)
     change_val = current.get("change", 0)
-    symbol_label = label.Label(terminalio.FONT, text=symbol, color=0xFFFFFF, x=0, y=8)
+    cached = last_displayed_graphs.get(symbol)
+    # Reuse the cached screen only if the graph AND the price text are unchanged.
+    # (Prices update every 6 min but history only hourly, so checking just the
+    # history used to leave a stale price on screen for up to an hour.)
+    if (cached and cached["history"] is history
+            and cached["price"] == price_val and cached["change"] == change_val):
+        print(f"No changes in data for {symbol}. Updating display focus.")
+        display.root_group = cached["group"]
+        return True
+
+    change_text = format_change(change_val)
     change_color = 0x00FF00 if change_val >= 0 else 0xFF0000
-    change_label = label.Label(terminalio.FONT, text=f"{change_val:+.1f}%", color=change_color, x=24, y=8)
-    price_label = label.Label(terminalio.FONT, text=f"${price_val:.2f}", color=0xFFFFFF, x=0, y=24)
+    # Graph uses the same colour as the 24h change text (green up, red down);
+    # only the colour depends on it, the shape still comes from the history
+    graph_group = draw_price_history_graph(history, symbol, change_color)
+    if not graph_group:
+        # Never show a coin without its graph: leave the screen as it is
+        print(f"No graph for {symbol} yet, skipping it for now.")
+        return False
+    # Normal case (symbol of 4 characters or less): same layout as before,
+    # with the change at x=24. Longer symbols push the change right so they
+    # don't overlap it; if there isn't room, the change sits against the right
+    # edge and the symbol is trimmed to the space left.
+    change_width = len(change_text) * CHAR_WIDTH
+    if len(symbol) <= 4:
+        change_x = 24
+    else:
+        change_x = len(symbol) * CHAR_WIDTH + 2
+    change_x = min(change_x, 64 - change_width)
+    max_symbol_chars = change_x // CHAR_WIDTH
+    symbol_label = label.Label(terminalio.FONT, text=symbol[:max_symbol_chars], color=0xFFFFFF, x=0, y=8)
+    change_label = label.Label(terminalio.FONT, text=change_text, color=change_color, x=change_x, y=8)
+    price_label = label.Label(terminalio.FONT, text=format_price(price_val), color=0xFFFFFF, x=0, y=24)
     display_group = displayio.Group()
     display_group.append(symbol_label)
     display_group.append(change_label)
     display_group.append(price_label)
     display_group.append(graph_group)
     display.root_group = display_group
-    last_displayed_graphs[symbol] = {"group": display_group, "history": history}
+    last_displayed_graphs[symbol] = {"group": display_group, "history": history,
+                                     "price": price_val, "change": change_val}
     print(f"Display updated for {symbol}.")
+    return True
+
+def graph_due(sym):
+    """True if this coin's graph has never been downloaded or is over an hour old."""
+    last = hist_last_updated.get(sym)
+    return last is None or time.monotonic() - last >= HIST_UPDATE_INTERVAL
+
+def download_one_due_graph():
+    """
+    Download at most one graph that is due (still hourly per coin, so the
+    number of CoinGecko calls is unchanged). Returns True if it tried one.
+    Called while a complete coin is on screen, so slow or rate-limited
+    downloads never leave the panel stuck on a loading screen.
+    """
+    for sym in list(CRYPTO_SYMBOLS):
+        if sym in latest_prices and graph_due(sym):
+            history = fetch_price_history(sym)
+            if sym in CRYPTO_SYMBOLS:  # skip coins removed during the download
+                latest_history[sym] = history
+            return True
+    return False
+
+def coin_ready(sym):
+    """A coin is shown only when it has both a price and a graph."""
+    return sym in latest_prices and len(latest_history.get(sym) or []) >= 2
+
+# ========= Startup =========
+display_message(["Connecting"], [24])
+print(f"System time at startup: {time.localtime()}")
+
+try:
+    print("Scanning for available WiFi networks...")
+    networks = wifi.radio.start_scanning_networks()
+    available_networks = [network.ssid for network in networks]
+    wifi.radio.stop_scanning_networks()
+    print(f"Available networks: {available_networks}")
+except Exception as e:
+    print(f"WiFi scan failed: {e}")
+
+if ensure_network():
+    ip_parts = str(wifi.radio.ipv4_address).split(".")
+    display_message(["IP", f"{ip_parts[0]}.{ip_parts[1]}", f"{ip_parts[2]}.{ip_parts[3]}"], [8, 24, 40])
+    time.sleep(5)
+    display_message(["Loading"], [24])
+else:
+    # Not fatal any more: the main loop keeps retrying until WiFi is back
+    print("Failed to connect to WiFi, will keep retrying")
+    display_message(["No WiFi", "Retrying"], [16, 32])
 
 # ========= Main Loop (Data Fetch & Display Update) =========
 while True:
     try:
         gc.collect()
         print(f"Free memory: {gc.mem_free()} bytes")
-        monitor_wifi_connection()
+        if not monitor_wifi_connection():
+            display_message(["No WiFi", "Retrying"], [16, 32])
+            time.sleep(30)
+            continue
         log_signal_strength()
         
         # Handle web server requests (polling)
-        if web_server:
-            web_server.poll()
-        
+        poll_web_server()
+
         current_time = time.monotonic()
-        if current_time - last_fetched_time >= fetch_interval or not latest_prices:
-            print("Fetching new data...")
-            latest_prices = fetch_crypto_prices()
-            for sym in CRYPTO_SYMBOLS:
-                latest_history[sym] = fetch_price_history(sym)
-            last_fetched_time = current_time
+        if refresh_requested or current_time - last_fetched_time >= fetch_interval:
+            print("Fetching new data..." + (" (requested from dashboard)" if refresh_requested else ""))
+            refresh_requested = False
+            new_prices = fetch_crypto_prices()
+            if new_prices is None:
+                # Keep showing the last good prices and try again in a minute
+                # instead of wiping the screen and hammering the API every loop
+                last_fetched_time = current_time - fetch_interval + FETCH_RETRY_DELAY
+                fetch_ok = False
+            else:
+                for sym, info in new_prices.items():
+                    if sym in CRYPTO_SYMBOLS:  # skip coins removed during a retry wait
+                        latest_prices[sym] = info
+                last_fetched_time = current_time
+                last_price_fetch_ok = time.monotonic()
+                fetch_ok = True
+            fetch_count += 1  # lets the dashboard see that the fetch finished
+            # A Refresh pressed while this fetch was waiting out a rate limit is
+            # answered by this fetch; don't immediately start another one
+            refresh_requested = False
             print("Data fetch completed.")
-        for sym in CRYPTO_SYMBOLS:
+        # Loop over a snapshot so web requests handled during the 30 s wait
+        # can't raise "dictionary changed size during iteration"
+        shown = 0
+        # Carry on from the coin after the last one shown, so breaking out
+        # early for a price fetch doesn't skip the coins at the end of the list
+        coins = list(CRYPTO_SYMBOLS)
+        start = coins.index(last_shown_sym) + 1 if last_shown_sym in coins else 0
+        for sym in coins[start:] + coins[:start]:
+            if sym not in CRYPTO_SYMBOLS or not coin_ready(sym):
+                continue  # removed since the loop started, or graph not downloaded yet
             print(f"Displaying {sym}...")
-            if sym in latest_prices and sym in latest_history:
-                update_display(sym, latest_prices[sym], latest_history[sym])
-                print(f"Finished displaying {sym}. Cycling to the next coin...")
-                # Display each coin for 30 seconds, but poll server during this time
-                display_start = time.monotonic()
-                while time.monotonic() - display_start < 30:
-                    if web_server:
-                        web_server.poll()
-                    time.sleep(0.1)
+            if not update_display(sym, latest_prices[sym], latest_history[sym]):
+                continue
+            shown += 1
+            last_shown_sym = sym
+            shown_at = time.monotonic()
+            # While this complete coin is on screen, download the next graph that
+            # is due (a new coin, or one over an hour old). Then show this coin
+            # for the rest of its 30 seconds, polling the web server meanwhile.
+            # A dashboard Refresh cuts the wait short so the fetch starts now.
+            download_one_due_graph()
+            print(f"Finished displaying {sym}. Cycling to the next coin...")
+            wait_and_poll(max(0, 30 - (time.monotonic() - shown_at)), stop_on_refresh=True)
+            if refresh_requested or time.monotonic() - last_fetched_time >= fetch_interval:
+                break  # prices are due: fetch now instead of after the whole list
+        if shown == 0 and not refresh_requested:
+            # No coin has both a price and a graph yet (e.g. right after boot).
+            # Say what we're waiting for, and download graphs one at a time.
+            if latest_prices and any(graph_due(s) for s in latest_prices if s in CRYPTO_SYMBOLS):
+                display_message(["Loading", "graphs"], [16, 32])
+                download_one_due_graph()
+            else:
+                # Nothing to show and nothing to download (first fetch failed or
+                # no coins tracked). Wait so the loop doesn't spin and spam CoinGecko.
+                display_message(["Waiting", "for data"], [16, 32])
+                wait_and_poll(30, stop_on_refresh=True)
     except Exception as e:
         print(f"Error in main loop: {e}")
         time.sleep(5)

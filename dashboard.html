@@ -267,6 +267,17 @@
             `).join('');
         }
 
+        // Show 2 decimals for normal prices, but enough digits for coins worth
+        // less than a cent (toFixed(2) turned 0.00001234 into "0.00")
+        function formatPrice(price) {
+            if (!(price > 0)) return '0.00';
+            if (price >= 1) {
+                return price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            }
+            const decimals = Math.min(20, 3 - Math.floor(Math.log10(price)));
+            return price.toFixed(decimals);
+        }
+
         function displayPrices(prices) {
             const list = document.getElementById('prices-list');
             if (Object.keys(prices).length === 0) {
@@ -282,7 +293,7 @@
                             <div class="price-symbol">${symbol}</div>
                             <div class="price-change ${changeClass}">${change >= 0 ? '📈 +' : '📉 '}${change.toFixed(2)}% (24h)</div>
                         </div>
-                        <div class="price-value">$${data.price.toFixed(2)}</div>
+                        <div class="price-value">$${formatPrice(data.price)}</div>
                     </div>
                 `;
             }).join('');
@@ -298,7 +309,7 @@
             }
 
             try {
-                showStatus('Adding coin...', 'loading');
+                showStatus('Checking coin with CoinGecko...', 'loading');
                 const response = await fetch(`${API_BASE}/api/coins`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -308,15 +319,35 @@
                 if (response.ok) {
                     document.getElementById('symbol-input').value = '';
                     document.getElementById('coin-id-input').value = '';
-                    showStatus('Coin added successfully!', 'success');
+                    await showSaveResult(response, 'Coin added successfully!');
                     await loadCoins();
                     await loadPrices();
                 } else {
-                    showStatus('Error adding coin', 'error');
+                    // Show the device's reason, e.g. "'bitcoinn' is not a CoinGecko ID"
+                    let message = 'Error adding coin';
+                    try {
+                        const data = await response.json();
+                        if (data.message) message = data.message;
+                    } catch (e) { /* not JSON */ }
+                    showStatus(message, 'error');
                 }
             } catch (error) {
                 console.error('Error:', error);
                 showStatus('Error adding coin', 'error');
+            }
+        }
+
+        // The device can't save its coin list while it's plugged into a
+        // computer. Keep that warning on screen instead of a quick "success".
+        async function showSaveResult(response, successText) {
+            let message = '';
+            try {
+                message = (await response.json()).message || '';
+            } catch (e) { /* not JSON */ }
+            if (message.includes("couldn't be saved")) {
+                showStatus(message, 'error');
+            } else {
+                showStatus(successText, 'success');
             }
         }
 
@@ -330,7 +361,7 @@
                 });
 
                 if (response.ok) {
-                    showStatus('Coin removed successfully!', 'success');
+                    await showSaveResult(response, 'Coin removed successfully!');
                     await loadCoins();
                     await loadPrices();
                 } else {
@@ -342,11 +373,48 @@
             }
         }
 
+        const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+        // Ask the device to fetch new prices from CoinGecko, then wait until
+        // that fetch has finished. (This used to only re-read the device's
+        // cached prices, so nothing new came from CoinGecko.)
         async function refreshData() {
             try {
-                showStatus('Refreshing prices...', 'loading');
-                await loadPrices();
-                showStatus('Prices refreshed!', 'success');
+                showStatus('Asking device to fetch new prices...', 'loading');
+                const response = await fetch(`${API_BASE}/api/refresh`, { method: 'POST' });
+                const result = await response.json();
+                if (!response.ok) {
+                    showStatus(result.message || 'Error refreshing prices', 'error');
+                    return;
+                }
+                if (!result.queued) {
+                    // Device skipped it because prices are already fresh
+                    await loadPrices();
+                    showStatus(`${result.message || 'Prices are up to date'}, showing those`, 'success');
+                    return;
+                }
+                // Poll until the device reports a newer fetch (up to ~2.5 min,
+                // which covers CoinGecko rate-limit retries)
+                const startCount = result.fetch_count;
+                for (let i = 0; i < 75; i++) {
+                    await sleep(2000);
+                    let data;
+                    try {
+                        data = await (await fetch(`${API_BASE}/api/prices`)).json();
+                    } catch (e) {
+                        continue; // device is busy fetching; try again
+                    }
+                    if (data.fetch_count > startCount) {
+                        displayPrices(data.prices);
+                        if (data.fetch_ok) {
+                            showStatus('Prices refreshed!', 'success');
+                        } else {
+                            showStatus('CoinGecko fetch failed, showing last known prices', 'error');
+                        }
+                        return;
+                    }
+                }
+                showStatus('Device did not finish refreshing in time', 'error');
             } catch (error) {
                 console.error('Error:', error);
                 showStatus('Error refreshing prices', 'error');
