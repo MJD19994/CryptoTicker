@@ -21,7 +21,7 @@ from adafruit_display_shapes.rect import Rect  # Required for our filled-graph d
 try:
     from adafruit_httpserver import (
         Server, Request, Response,
-        BAD_REQUEST_400, NOT_FOUND_404, SERVICE_UNAVAILABLE_503,
+        BAD_REQUEST_400, FORBIDDEN_403, NOT_FOUND_404, SERVICE_UNAVAILABLE_503,
     )
     HTTPSERVER_AVAILABLE = True
 except ImportError:
@@ -29,7 +29,6 @@ except ImportError:
     print("Warning: adafruit_httpserver not available. Web GUI will be disabled.")
 
 # ========= Global Configuration and Variables =========
-fetch_interval = 480         # Fetch new prices every 8 minutes (480 seconds)
 DATA_RANGE_DAYS = 30         # Historical data range in days
 GRAPH_HEIGHT = 32            # Graph vertical scaling (32 pixels high)
 HIST_UPDATE_INTERVAL = 3600  # Only update historical data every hour (3600 seconds)
@@ -39,18 +38,32 @@ RATE_LIMIT_RETRIES = 2       # How many times to retry a request that got HTTP 4
 RATE_LIMIT_WAIT = 30         # Seconds to wait after the first 429 (doubles on the next one)
 RATE_LIMIT_MAX_WAIT = 60     # Never wait longer than this for a single retry
 MIN_REFRESH_INTERVAL = 60    # Dashboard "Refresh" won't refetch more often than this (CoinGecko rate limits)
+SETTINGS_FILE = "display_settings.json"  # Where the dashboard's Settings page is saved
+
+# Settings that can be changed on the dashboard's Settings page. These are the
+# defaults; saved values are loaded from SETTINGS_FILE at startup.
+DEFAULT_SETTINGS = {
+    "graph_follows_change": True,  # graph is green/red like the 24h change; False = always green
+    "seconds_per_coin": 30,        # how long each coin stays on the panel
+    "price_minutes": 8,            # fetch new prices this often
+}
+# Lowest and highest value allowed for each number setting. The price minimum
+# keeps the free CoinGecko API from rate limiting us.
+SETTING_LIMITS = {"seconds_per_coin": (10, 120), "price_minutes": (5, 60)}
 
 # Global caches and states
 latest_prices = {}           # Holds current prices (and change) for each coin
 latest_history = {}          # Holds historical data per coin
 last_displayed_graphs = {}   # Cache for display groups per coin
-last_fetched_time = -fetch_interval  # makes the first loop fetch immediately
+next_fetch_at = 0            # monotonic time of the next price fetch (0 = fetch right away)
 last_price_fetch_ok = None   # monotonic time of the last successful price fetch
 last_price_fetch_attempt = None  # monotonic time of the last price fetch, worked or not
 fetch_count = 0              # bumps after every price fetch attempt; the dashboard watches it
 fetch_ok = False             # whether the most recent price fetch worked
 refresh_requested = False    # set by the dashboard's Refresh button
-last_shown_sym = None        # coin most recently shown on the panel
+last_shown_sym = None        # coin most recently shown on the panel (the rotation carries on from it)
+shown_at = 0                 # monotonic time that coin went on the panel
+panel_message = []           # lines of text on the panel, or [] while it shows a coin
 hist_last_updated = {}       # Records when historical data was last updated per coin
 pool = None                  # Socket pool (created after WiFi connects)
 requests = None              # HTTP requests session (created after WiFi connects)
@@ -84,6 +97,51 @@ def load_tracked_coins():
 
 CRYPTO_SYMBOLS = load_tracked_coins()
 
+# ========= Settings =============
+def check_settings(data):
+    """
+    Return only the known settings from 'data', or raise ValueError if one of
+    them has a value that isn't allowed.
+    """
+    checked = {}
+    for name, default in DEFAULT_SETTINGS.items():
+        if name not in data:
+            continue
+        value = data[name]
+        if isinstance(default, bool):
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false")
+        else:
+            low, high = SETTING_LIMITS[name]
+            # True/False count as numbers in Python, so rule them out first
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{name} must be a whole number from {low} to {high}")
+        checked[name] = value
+    return checked
+
+def load_settings():
+    """Read SETTINGS_FILE. Anything missing or invalid falls back to its default."""
+    loaded = dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_FILE, "r") as f:
+            data = json.loads(f.read())
+        for name in DEFAULT_SETTINGS:
+            if name in data:
+                try:
+                    loaded.update(check_settings({name: data[name]}))
+                except ValueError as e:
+                    print("Ignoring saved setting:", e)
+    except Exception as e:
+        print("No saved settings, using defaults:", e)
+    print("Settings:", loaded)
+    return loaded
+
+settings = load_settings()
+
+def price_interval():
+    """Seconds between price fetches."""
+    return settings["price_minutes"] * 60
+
 # ========= Matrix Setup =========
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -109,11 +167,13 @@ ssid = os.getenv("CIRCUITPY_WIFI_SSID")
 password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
 
 def display_message(messages, y_positions):
+    global panel_message
     display_group = displayio.Group()
     for index, message in enumerate(messages):
         message_label = label.Label(terminalio.FONT, text=message, color=0xFFFFFF, x=0, y=y_positions[index])
         display_group.append(message_label)
     display.root_group = display_group
+    panel_message = messages
 
 # ========= HTML Dashboard =========
 def get_html_dashboard():
@@ -145,6 +205,66 @@ def json_error(request, message, status):
     response_json = json.dumps({"status": "error", "message": message})
     return Response(request, response_json, content_type='application/json', status=status)
 
+def same_site_only(handler):
+    """
+    Wrap a route that changes something so only our own dashboard can use it.
+    Browsers say which site a request comes from in the Origin header; without
+    this check, any web page opened on the home network could change the coins.
+    Tools like curl send no Origin and still work.
+    """
+    def checked(request, **params):
+        origin = request.headers.get("Origin")
+        if origin and origin != "http://" + request.headers.get("Host", ""):
+            return json_error(request, "Requests from other websites are not allowed", FORBIDDEN_403)
+        return handler(request, **params)
+    return checked
+
+def get_state():
+    """
+    Everything the dashboard shows, in one reply, so the page needs only one
+    small request at a time. "panel" is what the matrix is showing right now.
+    """
+    coins = []
+    for sym, coin_id in CRYPTO_SYMBOLS.items():
+        info = latest_prices.get(sym)
+        coins.append({
+            "symbol": sym,
+            "id": coin_id,
+            "price": info["price"] if info else None,
+            "change": info["change"] if info else None,
+            "ready": coin_ready(sym),
+        })
+    shown = None if panel_message else last_displayed_graphs.get(last_shown_sym)
+    if shown:
+        panel = {
+            "symbol": last_shown_sym,
+            "price": shown["price"],
+            "change": shown["change"],
+            "graph": shown["heights"],
+            "graph_green": shown["color"] == GREEN,
+        }
+    else:
+        panel = {"message": panel_message}
+    age = None
+    if last_price_fetch_ok is not None:
+        age = int(time.monotonic() - last_price_fetch_ok)
+    return {
+        "coins": coins,
+        "panel": panel,
+        "settings": settings,
+        "price_age": age,
+        "fetch_count": fetch_count,
+        "fetch_ok": fetch_ok,
+    }
+
+def state_response(request, message=None):
+    """Reply with the current state, plus an optional message for the user."""
+    state = get_state()
+    state["status"] = "success"
+    if message:
+        state["message"] = message
+    return Response(request, json.dumps(state), content_type='application/json')
+
 def setup_web_server():
     global web_server
     if not HTTPSERVER_AVAILABLE:
@@ -163,6 +283,51 @@ def setup_web_server():
             html = get_html_dashboard()
             return Response(request, html, content_type='text/html')
         
+        @web_server.route("/api/state", methods=["GET"])
+        def api_state(request):
+            """Coins, prices, settings and what's on the panel, for the dashboard."""
+            return state_response(request)
+
+        @web_server.route("/api/show", methods=["POST"])
+        @same_site_only
+        def api_show(request):
+            """Prev / Next buttons: switch the panel to another coin right away."""
+            try:
+                step = json.loads(request.body.decode("utf-8")).get("step")
+            except Exception:
+                step = None
+            if step not in (1, -1):
+                return json_error(request, "step must be 1 (next) or -1 (previous)", BAD_REQUEST_400)
+            if show_next_coin(step) is None:
+                return json_error(request, "No coin is ready to show yet", SERVICE_UNAVAILABLE_503)
+            return state_response(request)
+
+        @web_server.route("/api/settings", methods=["POST"])
+        @same_site_only
+        def api_settings(request):
+            """Change one or more settings. They apply right away and are saved."""
+            global next_fetch_at
+            try:
+                data = json.loads(request.body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Settings must be a JSON object")
+                changes = check_settings(data)
+            except Exception as e:
+                return json_error(request, str(e), BAD_REQUEST_400)
+            old = dict(settings)
+            settings.update(changes)
+            if settings["price_minutes"] != old["price_minutes"] and fetch_ok:
+                # Count the new interval from the last fetch. (After a failed
+                # fetch, leave the one-minute retry alone.)
+                next_fetch_at = last_price_fetch_ok + price_interval()
+            if settings["graph_follows_change"] != old["graph_follows_change"]:
+                redraw_current_coin()
+            message = "Saved"
+            # Skip the write if nothing changed, unless an earlier save failed
+            if (settings != old or not settings_saved) and not save_settings():
+                message += SAVE_FAILED_NOTE
+            return state_response(request, message)
+
         @web_server.route("/api/coins", methods=["GET"])
         def get_coins(request):
             """Get list of tracked coins."""
@@ -171,6 +336,7 @@ def setup_web_server():
             return Response(request, response_json, content_type='application/json')
         
         @web_server.route("/api/coins", methods=["POST"])
+        @same_site_only
         def add_coin(request):
             """Add a new coin."""
             try:
@@ -197,6 +363,7 @@ def setup_web_server():
                 if CRYPTO_SYMBOLS.get(symbol) != coin_id:
                     # New coin, or the symbol now points at a different ID:
                     # drop anything cached under the old ID
+                    leave_panel(symbol)
                     for cache in (latest_history, hist_last_updated, last_displayed_graphs):
                         cache.pop(symbol, None)
                 CRYPTO_SYMBOLS[symbol] = coin_id
@@ -204,16 +371,17 @@ def setup_web_server():
                 message = f"Added {symbol}"
                 if not save_coin_config():
                     message += SAVE_FAILED_NOTE
-                response_json = json.dumps({"status": "success", "message": message})
-                return Response(request, response_json, content_type='application/json')
+                return state_response(request, message)
             except Exception as e:
                 return json_error(request, str(e), BAD_REQUEST_400)
         
         @web_server.route("/api/coins/<coin>", methods=["DELETE"])
+        @same_site_only
         def remove_coin(request, coin):
             """Remove a coin."""
             symbol = coin.upper()
             if symbol in CRYPTO_SYMBOLS:
+                leave_panel(symbol)
                 del CRYPTO_SYMBOLS[symbol]
                 if symbol in latest_prices:
                     del latest_prices[symbol]
@@ -225,8 +393,7 @@ def setup_web_server():
                 message = f"Removed {symbol}"
                 if not save_coin_config():
                     message += SAVE_FAILED_NOTE
-                response_json = json.dumps({"status": "success", "message": message})
-                return Response(request, response_json, content_type='application/json')
+                return state_response(request, message)
             else:
                 return json_error(request, f"{symbol} not found", NOT_FOUND_404)
         
@@ -248,6 +415,7 @@ def setup_web_server():
             return Response(request, response_json, content_type='application/json')
 
         @web_server.route("/api/refresh", methods=["POST"])
+        @same_site_only
         def request_refresh(request):
             """Ask the main loop to fetch fresh prices as soon as possible."""
             global refresh_requested
@@ -323,10 +491,23 @@ def wait_and_poll(seconds, stop_on_refresh=False):
             return
         time.sleep(0.1)
 
+def wait_for_coin_turn():
+    """
+    Keep the current coin on the panel for the rest of its time, answering the
+    dashboard meanwhile. Prev/Next restart the time (they change shown_at) and
+    a new "seconds per coin" counts straight away. Returns early if the
+    dashboard asked for a refresh or the panel no longer shows a coin.
+    """
+    while time.monotonic() - shown_at < settings["seconds_per_coin"]:
+        poll_web_server()
+        if refresh_requested or panel_message:
+            return
+        time.sleep(0.1)
+
 # CircuitPython can't write its own files while a computer has the
 # CIRCUITPY drive mounted over USB, so changes then last only until a restart
-SAVE_FAILED_NOTE = (", but it couldn't be saved (the board can't save while it's "
-                    "plugged into a computer), so it will be gone after a restart")
+SAVE_FAILED_NOTE = (". This works now, but it will be lost when the board restarts, "
+                    "because the board can't save while it's plugged into a computer.")
 
 def save_coin_config():
     """Save current coin configuration to coin_config.txt"""
@@ -339,6 +520,21 @@ def save_coin_config():
     except Exception as e:
         print(f"Error saving coin config: {e}")
         return False
+
+settings_saved = True  # False while SETTINGS_FILE is behind the settings in use
+
+def save_settings():
+    """Save the current settings to SETTINGS_FILE. Returns True if it worked."""
+    global settings_saved
+    try:
+        with open(SETTINGS_FILE, "w") as f:
+            f.write(json.dumps(settings))
+        print("Settings saved:", settings)
+        settings_saved = True
+    except Exception as e:
+        print(f"Error saving settings: {e}")
+        settings_saved = False
+    return settings_saved
 
 
 # ========= Network Context & Time Synchronization =========
@@ -572,11 +768,15 @@ def fetch_crypto_prices():
         return None
 
 # ========= Graph Drawing Functions =========
-def draw_price_history_graph(prices, symbol, graph_color=0x00FF00):
+GREEN = 0x00FF00
+RED = 0xFF0000
+
+def draw_price_history_graph(prices, symbol, graph_color=GREEN):
     """
     Draw a filled area graph in classic stock ticker style.
     For each x-coordinate from 0 to 63, interpolate a normalized price value
     using your historical data, then draw a vertical rectangle from that y to the bottom.
+    Returns (display group, list of the 64 bar heights), or None if it can't be drawn.
     """
     print(f"Drawing filled area graph for {symbol}...")
     if not prices:
@@ -603,6 +803,7 @@ def draw_price_history_graph(prices, symbol, graph_color=0x00FF00):
         return None
 
     graph_group = displayio.Group()
+    heights = []  # sent to the dashboard so it can show the same graph
     # For every x coordinate from 0 to 63, interpolate a y coordinate based on the smoothed data.
     for x in range(64):
         t = (x / 63) * (n - 1)
@@ -617,8 +818,9 @@ def draw_price_history_graph(prices, symbol, graph_color=0x00FF00):
         height = 63 - y + 1
         r = Rect(x, y, 1, height, fill=graph_color)
         graph_group.append(r)
+        heights.append(height)
     print(f"Filled area graph for {symbol} drawn successfully.")
-    return graph_group
+    return graph_group, heights
 
 
 CHAR_WIDTH = 6        # terminalio.FONT is 6 px per character
@@ -663,28 +865,32 @@ def format_change(change):
     return "%+.1f%%" % change
 
 def update_display(symbol, current, history):
+    global panel_message
     print(f"Updating display for {symbol}...")
     price_val = current.get("price", 0)
     change_val = current.get("change", 0)
+    change_color = GREEN if change_val >= 0 else RED
+    # By default the graph uses the same colour as the 24h change text (green
+    # up, red down); the Settings page can turn that off to keep it green
+    graph_color = change_color if settings["graph_follows_change"] else GREEN
     cached = last_displayed_graphs.get(symbol)
     # Reuse the cached screen only if the graph AND the price text are unchanged.
-    # (Prices update every 6 min but history only hourly, so checking just the
+    # (Prices update more often than the hourly history, so checking just the
     # history used to leave a stale price on screen for up to an hour.)
-    if (cached and cached["history"] is history
+    if (cached and cached["history"] is history and cached["color"] == graph_color
             and cached["price"] == price_val and cached["change"] == change_val):
         print(f"No changes in data for {symbol}. Updating display focus.")
         display.root_group = cached["group"]
+        panel_message = []
         return True
 
     change_text = format_change(change_val)
-    change_color = 0x00FF00 if change_val >= 0 else 0xFF0000
-    # Graph uses the same colour as the 24h change text (green up, red down);
-    # only the colour depends on it, the shape still comes from the history
-    graph_group = draw_price_history_graph(history, symbol, change_color)
-    if not graph_group:
+    graph = draw_price_history_graph(history, symbol, graph_color)
+    if not graph:
         # Never show a coin without its graph: leave the screen as it is
         print(f"No graph for {symbol} yet, skipping it for now.")
         return False
+    graph_group, heights = graph
     # Normal case (symbol of 4 characters or less): same layout as before,
     # with the change at x=24. Longer symbols push the change right so they
     # don't overlap it; if there isn't room, the change sits against the right
@@ -705,8 +911,10 @@ def update_display(symbol, current, history):
     display_group.append(price_label)
     display_group.append(graph_group)
     display.root_group = display_group
+    panel_message = []
     last_displayed_graphs[symbol] = {"group": display_group, "history": history,
-                                     "price": price_val, "change": change_val}
+                                     "price": price_val, "change": change_val,
+                                     "color": graph_color, "heights": heights}
     print(f"Display updated for {symbol}.")
     return True
 
@@ -733,6 +941,47 @@ def download_one_due_graph():
 def coin_ready(sym):
     """A coin is shown only when it has both a price and a graph."""
     return sym in latest_prices and len(latest_history.get(sym) or []) >= 2
+
+def show_next_coin(step=1):
+    """
+    Put the next coin (step=1) or the previous one (step=-1) on the panel,
+    skipping coins that aren't ready. Used by the rotation and by the
+    dashboard's Prev/Next buttons. Returns the coin shown, or None (leaving
+    the panel as it is) if no coin is ready.
+    """
+    global last_shown_sym, shown_at
+    coins = list(CRYPTO_SYMBOLS)
+    count = len(coins)
+    if last_shown_sym in coins:
+        index = coins.index(last_shown_sym)
+    else:
+        index = -1 if step > 0 else 0  # so the first step lands on the first / last coin
+    for _ in range(count):
+        index = (index + step) % count
+        sym = coins[index]
+        if coin_ready(sym) and update_display(sym, latest_prices[sym], latest_history[sym]):
+            last_shown_sym = sym
+            shown_at = time.monotonic()
+            return sym
+    return None
+
+def redraw_current_coin():
+    """Redraw the coin on the panel after a setting changed how it looks."""
+    if not panel_message and last_shown_sym in CRYPTO_SYMBOLS and coin_ready(last_shown_sym):
+        update_display(last_shown_sym, latest_prices[last_shown_sym], latest_history[last_shown_sym])
+
+def leave_panel(symbol):
+    """
+    If this coin is on the panel, move on to another one. Called just before a
+    coin is removed or its ID changes, so the old one doesn't stay on screen.
+    """
+    global last_shown_sym
+    if panel_message or symbol != last_shown_sym:
+        return
+    if show_next_coin(1) in (None, symbol):
+        # No other coin is ready
+        last_shown_sym = None
+        display_message(["Waiting", "for data"], [16, 32])
 
 # ========= Startup =========
 display_message(["Connecting"], [24])
@@ -772,20 +1021,20 @@ while True:
         poll_web_server()
 
         current_time = time.monotonic()
-        if refresh_requested or current_time - last_fetched_time >= fetch_interval:
+        if refresh_requested or current_time >= next_fetch_at:
             print("Fetching new data..." + (" (requested from dashboard)" if refresh_requested else ""))
             refresh_requested = False
             new_prices = fetch_crypto_prices()
             if new_prices is None:
                 # Keep showing the last good prices and try again in a minute
                 # instead of wiping the screen and hammering the API every loop
-                last_fetched_time = current_time - fetch_interval + FETCH_RETRY_DELAY
+                next_fetch_at = current_time + FETCH_RETRY_DELAY
                 fetch_ok = False
             else:
                 for sym, info in new_prices.items():
                     if sym in CRYPTO_SYMBOLS:  # skip coins removed during a retry wait
                         latest_prices[sym] = info
-                last_fetched_time = current_time
+                next_fetch_at = current_time + price_interval()
                 last_price_fetch_ok = time.monotonic()
                 fetch_ok = True
             fetch_count += 1  # lets the dashboard see that the fetch finished
@@ -794,30 +1043,24 @@ while True:
             # answered by this fetch; don't immediately start another one
             refresh_requested = False
             print("Data fetch completed.")
-        # Loop over a snapshot so web requests handled during the 30 s wait
-        # can't raise "dictionary changed size during iteration"
         shown = 0
-        # Carry on from the coin after the last one shown, so breaking out
-        # early for a price fetch doesn't skip the coins at the end of the list
-        coins = list(CRYPTO_SYMBOLS)
-        start = coins.index(last_shown_sym) + 1 if last_shown_sym in coins else 0
-        for sym in coins[start:] + coins[:start]:
-            if sym not in CRYPTO_SYMBOLS or not coin_ready(sym):
-                continue  # removed since the loop started, or graph not downloaded yet
+        # One round of the coins. Each step carries on from the coin that is on
+        # the panel at that moment, so Prev/Next and breaking out early for a
+        # price fetch never lose the place in the list.
+        for _ in range(len(CRYPTO_SYMBOLS)):
+            sym = show_next_coin(1)
+            if sym is None:
+                break  # no coin has both a price and a graph yet
             print(f"Displaying {sym}...")
-            if not update_display(sym, latest_prices[sym], latest_history[sym]):
-                continue
             shown += 1
-            last_shown_sym = sym
-            shown_at = time.monotonic()
             # While this complete coin is on screen, download the next graph that
             # is due (a new coin, or one over an hour old). Then show this coin
-            # for the rest of its 30 seconds, polling the web server meanwhile.
+            # for the rest of its time, polling the web server meanwhile.
             # A dashboard Refresh cuts the wait short so the fetch starts now.
             download_one_due_graph()
-            print(f"Finished displaying {sym}. Cycling to the next coin...")
-            wait_and_poll(max(0, 30 - (time.monotonic() - shown_at)), stop_on_refresh=True)
-            if refresh_requested or time.monotonic() - last_fetched_time >= fetch_interval:
+            wait_for_coin_turn()
+            print(f"Finished displaying {last_shown_sym}. Cycling to the next coin...")
+            if refresh_requested or time.monotonic() >= next_fetch_at:
                 break  # prices are due: fetch now instead of after the whole list
         if shown == 0 and not refresh_requested:
             # No coin has both a price and a graph yet (e.g. right after boot).

@@ -5,11 +5,12 @@ A CircuitPython application that displays cryptocurrency prices and 30-day price
 ## Features
 
 - **Matrix Display**: Real-time cryptocurrency price display with beautiful line graphs
-- **Automatic Cycling**: Cycles through tracked coins every 30 seconds
-- **Web Dashboard**: Responsive web GUI for adding/removing coins and viewing current prices
+- **Automatic Cycling**: Cycles through tracked coins every 30 seconds (adjustable)
+- **Web Dashboard**: Responsive web GUI that shows what's on the panel, with Prev/Next buttons, adding/removing coins and current prices
+- **Settings Page**: Change the graph color, time per coin and price interval from the browser
 - **30-Day History**: Fetches and displays historical price data from CoinGecko API
 - **Price Alerts**: 24-hour percentage change indicators (green for gains, red for losses)
-- **Persistent Configuration**: Coin selections saved to local config file
+- **Persistent Configuration**: Coin selections and settings saved on the board
 - **Auto-Reconnect**: Automatic WiFi reconnection on connection loss
 - **Responsive Design**: Web dashboard works on desktop, tablet, and mobile devices
 
@@ -77,17 +78,28 @@ XRP, ripple
 ## Usage
 
 1. **Power on the device** - It will connect to WiFi automatically
-2. **View on Matrix** - Prices cycle through automatically every 30 seconds
+2. **View on Matrix** - Prices cycle through automatically (every 30 seconds by default)
 3. **Access Dashboard** - Open your browser and go to `http://<device_ip>`
    - Find your device IP in the serial console output
    - Default: `http://192.168.1.218` (may vary on your network)
 
 ### Dashboard Features
 
-- **Add New Coin**: Enter symbol (e.g., BTC) and CoinGecko ID (e.g., bitcoin)
-- **Remove Coin**: Click "Remove" button next to any tracked coin
+- **Panel View**: Shows what the matrix is showing right now
+- **Prev / Next**: Switch the matrix to another coin right away (coins whose graph hasn't loaded yet are skipped)
+- **Add a Coin**: Enter symbol (e.g., BTC) and CoinGecko ID (e.g., bitcoin)
+- **Remove Coin**: Click the × next to any tracked coin
 - **Refresh Prices**: Manually fetch latest price data
-- **Current Prices**: View all tracked coins with 24-hour percentage changes
+- **Settings** (saved to `display_settings.json` on the board):
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| Graph follows 24h color (off = always green) | On | On / Off |
+| Time on each coin | 30 seconds | 10 to 120 seconds |
+| Get new prices every | 8 minutes | 5 to 60 minutes |
+
+The board can't save coins or settings while it's plugged into a computer. The dashboard warns you when that happens.
+
 <img width="418" height="853" alt="Screenshot 2026-02-25 201215" src="https://github.com/user-attachments/assets/623a4a8c-6bec-408c-a805-6dec2594155a" />
 
 ## API Endpoints
@@ -99,19 +111,25 @@ The web server provides JSON API endpoints:
   - Body: `{"symbol": "BTC", "id": "bitcoin"}`
 - `DELETE /api/coins/<symbol>` - Remove a coin
 - `GET /api/prices` - Get current prices and 24h changes
+- `POST /api/refresh` - Fetch new prices now
+- `GET /api/state` - Everything the dashboard shows: coins, prices, settings and what's on the panel
+- `POST /api/show` - Switch the panel to the next or previous coin
+  - Body: `{"step": 1}` or `{"step": -1}`
+- `POST /api/settings` - Change one or more settings
+  - Body: `{"graph_follows_change": true, "seconds_per_coin": 30, "price_minutes": 8}`
 
 ## Data Source
 
 Price data is fetched from the **CoinGecko API** (free tier, no API key required).
 
-- Current prices updated every 6 minutes
-- 30-day historical data fetched with each update
+- Current prices updated every 8 minutes (adjustable in Settings)
+- 30-day historical data updated once an hour per coin
 - Rate limiting: ~5 requests per minute recommended
 
 ## Performance Notes
 
 - Memory usage: ~2MB available for heap
-- Display refresh: 30 second intervals per coin
+- Display refresh: 30 second intervals per coin (adjustable in Settings)
 - Web server polling: 0.1 second intervals during display
 - Matrix update rate: 125 Hz (built-in)
 
@@ -175,7 +193,7 @@ This project is compatible with **CircuitPython 9.x and 10.x**. Tested with Circ
 ### Customization Ideas
 
 - Change coins displayed with coin_config.txt
-- Modify display update interval (30 seconds in main loop)
+- Change the default settings (DEFAULT_SETTINGS in code.py)
 - Adjust graph height (GRAPH_HEIGHT variable)
 - Customize web dashboard colors in dashboard.html
 - Add price alerts or notifications
