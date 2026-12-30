@@ -205,16 +205,46 @@ def json_error(request, message, status):
     response_json = json.dumps({"status": "error", "message": message})
     return Response(request, response_json, content_type='application/json', status=status)
 
+def is_our_address(host):
+    """
+    True if the Host header names this board: its IP address (optionally with
+    :80) or its .local name. A web page can point its own domain name at the
+    board's IP ("DNS rebinding"); its requests then carry that domain as the
+    Host, so checking Host stops it reading or changing anything.
+    """
+    host = (host or "").lower()
+    allowed = []
+    if server_ip:
+        allowed += [server_ip, server_ip + ":80"]
+    try:
+        name = str(wifi.radio.hostname).lower() + ".local"
+        allowed += [name, name + ":80"]
+    except Exception:
+        pass
+    return host in allowed
+
+def own_address_only(handler):
+    """Wrap a route so it only answers requests addressed to this board."""
+    def checked(request, **params):
+        if not is_our_address(request.headers.get("Host")):
+            return json_error(request, "Use the board's own address", FORBIDDEN_403)
+        return handler(request, **params)
+    return checked
+
 def same_site_only(handler):
     """
     Wrap a route that changes something so only our own dashboard can use it.
     Browsers say which site a request comes from in the Origin header; without
     this check, any web page opened on the home network could change the coins.
-    Tools like curl send no Origin and still work.
+    Tools like curl send no Origin and still work. The Host must also be this
+    board's own address (see is_our_address).
     """
     def checked(request, **params):
+        host = request.headers.get("Host", "")
+        if not is_our_address(host):
+            return json_error(request, "Use the board's own address", FORBIDDEN_403)
         origin = request.headers.get("Origin")
-        if origin and origin != "http://" + request.headers.get("Host", ""):
+        if origin and origin.lower() != "http://" + host.lower():
             return json_error(request, "Requests from other websites are not allowed", FORBIDDEN_403)
         return handler(request, **params)
     return checked
@@ -278,12 +308,14 @@ def setup_web_server():
         
         # Register routes
         @web_server.route("/")
+        @own_address_only
         def serve_index(request):
             """Serve the main HTML dashboard."""
             html = get_html_dashboard()
             return Response(request, html, content_type='text/html')
         
         @web_server.route("/api/state", methods=["GET"])
+        @own_address_only
         def api_state(request):
             """Coins, prices, settings and what's on the panel, for the dashboard."""
             return state_response(request)
@@ -329,6 +361,7 @@ def setup_web_server():
             return state_response(request, message)
 
         @web_server.route("/api/coins", methods=["GET"])
+        @own_address_only
         def get_coins(request):
             """Get list of tracked coins."""
             coins_list = [{"symbol": sym, "id": coin_id} for sym, coin_id in CRYPTO_SYMBOLS.items()]
@@ -398,6 +431,7 @@ def setup_web_server():
                 return json_error(request, f"{symbol} not found", NOT_FOUND_404)
         
         @web_server.route("/api/prices", methods=["GET"])
+        @own_address_only
         def get_prices(request):
             """Get current prices."""
             prices_data = {}
