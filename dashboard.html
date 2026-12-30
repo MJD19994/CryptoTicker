@@ -68,12 +68,14 @@ main { flex: 999 1 440px; min-width: 0; }
 form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 form label { flex: 1 1 110px; min-width: 0; font-size: 14px; color: #c3c9cf; }
 form label + label { flex: 2 1 160px; }
-input[type=text] {
+input[type=text], input[type=password], input[type=time], select {
     display: block; width: 100%; min-height: 48px; margin-top: 4px; padding: 0 14px;
     border: 1px solid var(--field); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 16px;
 }
 form button { flex: 1 0 96px; min-height: 48px; border: 0; background: var(--accent); color: var(--bg); }
 form button:hover:not(:disabled) { background: #ffc558; }
+.go { border: 0; background: var(--accent); color: var(--bg); }
+.go:hover:not(:disabled) { background: #ffc558; }
 
 .card { padding: 0 16px; background: var(--card); border-radius: 10px; }
 .card > div { padding: 18px 0; }
@@ -90,6 +92,12 @@ form button:hover:not(:disabled) { background: #ffc558; }
 }
 .switch input:checked { background: var(--accent); }
 .switch input:checked::after { left: 32px; background: var(--bg); }
+.pair { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+.pair label { flex: 1 1 120px; font-size: 14px; color: #c3c9cf; }
+.sub { margin-top: 12px; }
+#page-settings h3 { margin: 16px 0 0; font-size: 17px; }
+a { color: var(--accent); }
+footer { margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--line); }
 .samples { display: flex; gap: 12px; margin-top: 14px; }
 .samples div { flex: 1; font-size: 13px; color: var(--muted); }
 .samples canvas { border: 6px solid #000; border-radius: 4px; margin-bottom: 4px; }
@@ -131,6 +139,7 @@ input[type=range] { display: block; width: 100%; height: 44px; margin: 0; accent
                         <button id="refresh">Refresh prices</button>
                     </div>
                     <ul id="coins"></ul>
+                    <p class="muted">Prices and graphs: <a href="https://www.coingecko.com" target="_blank" rel="noopener">Powered by CoinGecko</a></p>
                     <p id="no-coins" class="muted" hidden>No coins yet. Add one below and it will appear on the panel once its graph has loaded.</p>
                 </div>
                 <div class="stack add">
@@ -171,21 +180,96 @@ input[type=range] { display: block; width: 100%; height: 44px; margin: 0; accent
                         <div class="row muted"><span>10 s</span><span>2 min</span></div>
                     </div>
                     <div class="slide">
+                        <div class="row"><b id="bright-label">Brightness</b><output id="bright-out"></output></div>
+                        <input type="range" id="bright" min="5" max="100" step="5" aria-labelledby="bright-label">
+                    </div>
+                    <div class="slide">
+                        <label class="switch">
+                            <span><b>Night hours</b><br>
+                            <span class="muted">Dim the panel or turn it off at night.</span></span>
+                            <input type="checkbox" role="switch" id="night">
+                        </label>
+                        <div id="night-options">
+                            <div class="pair">
+                                <label>From<input type="time" id="from"></label>
+                                <label>Until<input type="time" id="until"></label>
+                            </div>
+                            <div class="row sub"><span id="dim-label">Brightness at night</span><output id="dim-out"></output></div>
+                            <input type="range" id="dim" min="0" max="100" step="5" aria-labelledby="dim-label">
+                            <p id="clock" class="muted"></p>
+                        </div>
+                    </div>
+                    <div>
+                        <label><b>Panel color order</b>
+                            <select id="order">
+                                <option value="RGB">Red, green, blue (most panels)</option>
+                                <option value="RBG">Red, blue, green</option>
+                                <option value="GRB">Green, red, blue</option>
+                                <option value="GBR">Green, blue, red</option>
+                                <option value="BRG">Blue, red, green</option>
+                                <option value="BGR">Blue, green, red</option>
+                            </select>
+                        </label>
+                        <p class="muted sub">Only change this if the colors on your panel don't match the picture on this page. Try each one until they do.</p>
+                    </div>
+                </div>
+                <h3>Prices</h3>
+                <div class="card">
+                    <div class="slide">
                         <div class="row"><b id="mins-label">Get new prices every</b><output id="mins-out"></output></div>
                         <input type="range" id="mins" min="5" max="60" step="1" aria-labelledby="mins-label">
                         <div class="row muted"><span>5 min</span><span>1 hour</span></div>
                         <p class="muted">5 minutes is the lowest, to stay within CoinGecko's free limits.</p>
+                    </div>
+                    <div>
+                        <b>CoinGecko key (optional)</b>
+                        <p class="muted">Makes prices more reliable. Get a free Demo key at
+                        <a href="https://www.coingecko.com/en/api/pricing" target="_blank" rel="noopener">coingecko.com</a>.</p>
+                        <form id="key-form" class="sub" autocomplete="off">
+                            <label id="key-label">Demo key
+                                <input type="password" id="key" maxlength="80" autocomplete="off" spellcheck="false">
+                            </label>
+                            <button id="key-save">Save key</button>
+                        </form>
+                        <p id="key-note" class="muted sub"></p>
+                        <button id="key-remove" class="sub">Remove key</button>
+                    </div>
+                </div>
+                <h3>Updates</h3>
+                <div class="card">
+                    <div>
+                        <b id="version"></b>
+                        <p id="update-note" class="muted"></p>
+                        <div class="step sub">
+                            <button id="check">Check for updates</button>
+                            <button id="install" class="go" hidden>Install update</button>
+                        </div>
                     </div>
                 </div>
                 <div><button id="reset">Reset to defaults</button></div>
             </section>
         </main>
     </div>
+    <footer class="row muted">
+        <span id="address"></span>
+        <a href="https://github.com/MJD19994/CryptoTicker" target="_blank" rel="noopener" id="about">CryptoTicker</a>
+    </footer>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
-const DEFAULTS = { graph_follows_change: true, seconds_per_coin: 30, price_minutes: 8 };
+// What "Reset to defaults" sets. The color order belongs to the panel, so it stays.
+const DEFAULTS = {
+    graph_follows_change: true, seconds_per_coin: 30, price_minutes: 8, brightness: 100,
+    night: false, night_start: 1320, night_end: 420, night_brightness: 0
+};
+// Sliders: element id -> setting, and how to write its value
+const SLIDERS = {
+    secs: ['seconds_per_coin', v => v + ' seconds'],
+    mins: ['price_minutes', v => v + ' minutes'],
+    bright: ['brightness', v => v + '%'],
+    dim: ['night_brightness', v => +v ? v + '%' : 'Off']
+};
 const POLL_MS = 4000;       // how often to ask the board for its state
 const REPLY_MS = 60000;     // the board can't answer while it downloads, so be patient
 const GREEN = '#00ff00', RED = '#ff0000';
@@ -196,6 +280,7 @@ let pending = 0;            // changes the board hasn't answered yet
 let asking = null;          // coin whose "Remove this coin?" is open
 let refreshFrom = null;     // fetch_count when Refresh was pressed
 let refreshUntil = 0;
+let updating = null;        // {from, since} while the board installs an update
 let failures = 0;
 let statusTimer;
 
@@ -247,6 +332,11 @@ async function load() {
         const data = await api('/api/state');
         if (failures > 1) say('');
         failures = 0;
+        if (updating && data.version !== updating.from) { location.reload(); return; }
+        if (updating && (data.update.problem || Date.now() - updating.since > 600000)) {
+            say(data.update.problem || "The update didn't finish. You can try it again.", 'bad');
+            updating = null;
+        }
         // Skip a reply that may be older than a change we have sent since
         if (before === changes && !pending) {
             state = data;
@@ -254,12 +344,15 @@ async function load() {
         }
     } catch (error) {
         failures++;
-        if (failures > 1) say(error.message, 'bad');
+        if (failures > 1 && !updating) say(error.message, 'bad');
     }
 }
 
 async function poll() {
-    if (!document.hidden && !pending) await load();
+    if (!document.hidden && !pending) {
+        await load();
+        await keepZone();
+    }
     setTimeout(poll, refreshFrom === null ? POLL_MS : 2000);
 }
 
@@ -277,7 +370,7 @@ function say(text, kind = '') {
 function saySaved(reply, text) {
     if (!reply) return;
     const note = reply.message || '';
-    const at = note.indexOf(". This works now, but it will be lost");
+    const at = note.indexOf(". This works now, but");
     if (at >= 0) say(text + note.slice(at), 'bad');
     else say(text + '.', 'ok');
 }
@@ -450,7 +543,8 @@ function renderButtons() {
     $('add').disabled = !state || pending > 0;
     $('reset').disabled = !state || pending > 0
         || Object.keys(DEFAULTS).every(name => state.settings[name] === DEFAULTS[name]);
-    for (const id of ['follow', 'secs', 'mins']) $(id).disabled = !state;
+    for (const id of ['follow', 'night', 'from', 'until', 'order', ...Object.keys(SLIDERS)]) $(id).disabled = !state;
+    for (const id of ['key-save', 'key-remove', 'check', 'install']) $(id).disabled = !state || pending > 0 || !!updating;
 }
 
 function render() {
@@ -464,7 +558,9 @@ function render() {
             ? `The panel is showing ${panel.symbol} at ${webPrice(panel.price)}`
             : `The panel says: ${panel.message.join(' ')}`);
     });
-    $('panel-note').textContent = panel.symbol
+    $('panel-note').textContent = panel.off
+        ? `Your panel is off for the night, until ${clock(settings.night_end)}`
+        : panel.symbol
         ? `On your panel now, changes every ${settings.seconds_per_coin} s`
         : 'No coin on the panel right now';
 
@@ -476,10 +572,21 @@ function render() {
     // Leave the controls alone while a change is on its way to the board
     if (!pending && !dragging) {
         $('follow').checked = settings.graph_follows_change;
-        $('secs').value = settings.seconds_per_coin;
-        $('mins').value = settings.price_minutes;
+        for (const id in SLIDERS) $(id).value = settings[SLIDERS[id][0]];
         showSliders();
+        $('night').checked = settings.night;
+        $('order').value = settings.color_order;
+        for (const [id, name] of [['from', 'night_start'], ['until', 'night_end']]) {
+            if (document.activeElement !== $(id)) $(id).value = clock(settings[name]);
+        }
     }
+    $('night-options').hidden = !$('night').checked;
+    $('clock').textContent = state.clock === null
+        ? "The ticker doesn't know the time yet, so night hours will start working in a moment."
+        : `The ticker's clock says ${clock(state.clock)}.`;
+    renderKey();
+    renderUpdate();
+    $('address').textContent = 'This page: ' + (state.name ? `http://${state.name} or ` : '') + `http://${state.ip}`;
     ifChanged('samples', $('follow').checked, () => drawSamples($('follow').checked));
 
     if (refreshFrom !== null) {
@@ -541,8 +648,40 @@ async function removeCoin(symbol) {
 let dragging = false;
 
 function showSliders() {
-    $('secs-out').textContent = $('secs').value + ' seconds';
-    $('mins-out').textContent = $('mins').value + ' minutes';
+    for (const id in SLIDERS) $(id + '-out').textContent = SLIDERS[id][1]($(id).value);
+}
+
+// Minutes after midnight <-> "22:00"
+const clock = minutes => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+const minutesOf = text => +text.slice(0, 2) * 60 + +text.slice(3, 5);
+
+// The board only knows UTC. Tell it how far this browser's time zone is from
+// that, now and after each clock change in the next two years.
+const offsetAt = time => -new Date(time).getTimezoneOffset();
+function timeZone() {
+    const DAY = 86400000, now = Date.now(), plan = [[0, offsetAt(now)]];
+    for (let day = now; day < now + 731 * DAY && plan.length < 6; day += DAY) {
+        if (offsetAt(day) === offsetAt(day + DAY)) continue;
+        let before = day, after = day + DAY;
+        while (after - before > 1000) {
+            const middle = (before + after) / 2;
+            if (offsetAt(middle) === offsetAt(before)) before = middle; else after = middle;
+        }
+        plan.push([Math.round(after / 60000) * 60, offsetAt(after)]);
+    }
+    return plan;
+}
+
+// Send it again if the board has a different idea of this zone (you moved, or
+// its list of clock changes has nearly run out)
+let zoneSent = false;
+async function keepZone() {
+    if (zoneSent || !state || !state.settings.night) return;
+    zoneSent = true;
+    const known = state.settings.time_zone, plan = timeZone();
+    const boardOffset = seconds => known.reduce((offset, entry) => entry[0] <= seconds ? entry[1] : offset, (known[0] || [])[1]);
+    const same = [[Date.now() / 1000, plan[0][1]], ...plan.slice(1, 3)].every(([from, offset]) => boardOffset(from + 60) === offset);
+    if (!same) await change('/api/settings', 'POST', { time_zone: plan });
 }
 
 async function saveSettings(settings, text) {
@@ -553,7 +692,7 @@ $('follow').addEventListener('change', () => {
     const follow = $('follow').checked;
     saveSettings({ graph_follows_change: follow }, follow ? 'Graphs now follow the 24h color' : 'Graphs now stay green');
 });
-for (const id of ['secs', 'mins']) {
+for (const id in SLIDERS) {
     $(id).addEventListener('input', () => { dragging = true; showSliders(); });
 }
 // "change" fires once the slider is let go, so a drag is saved only once
@@ -565,6 +704,82 @@ $('mins').addEventListener('change', () => {
     dragging = false;
     saveSettings({ price_minutes: +$('mins').value }, `Prices now update every ${$('mins').value} minutes`);
 });
+$('bright').addEventListener('change', () => {
+    dragging = false;
+    saveSettings({ brightness: +$('bright').value }, `Brightness is now ${$('bright').value}%`);
+});
+$('dim').addEventListener('change', () => {
+    dragging = false;
+    const value = +$('dim').value;
+    saveSettings({ night_brightness: value }, value ? `Night brightness is now ${value}%` : 'The panel now turns off at night');
+});
+$('night').addEventListener('change', () => {
+    const night = $('night').checked;
+    saveSettings(night ? { night, time_zone: timeZone() } : { night }, night ? 'Night hours are on' : 'Night hours are off');
+});
+for (const [id, name, word] of [['from', 'night_start', 'start'], ['until', 'night_end', 'end']]) {
+    $(id).addEventListener('blur', () => {
+        const value = $(id).value;
+        if (!value || !state || minutesOf(value) === state.settings[name]) return;
+        saveSettings({ [name]: minutesOf(value) }, `Night hours now ${word} at ${value}`);
+    });
+}
+$('order').addEventListener('change', () => saveSettings({ color_order: $('order').value }, 'Color order changed'));
+
+function renderKey() {
+    $('key-form').hidden = state.has_key && !state.key_rejected;
+    $('key-remove').hidden = !state.has_key;
+    const calls = Math.round((43200 / state.settings.price_minutes + 720 * state.coins.length) / 100) * 100;
+    $('key-note').textContent = !state.has_key ? ''
+        : state.key_rejected ? "CoinGecko stopped accepting your key, so the ticker is carrying on without it."
+        : `Your key is in use. Your coins and price interval need about ${calls.toLocaleString()} calls a month; a free key allows 10,000.`;
+}
+
+async function saveKey(key, text) {
+    if (key) say('Checking the key with CoinGecko\u2026');
+    const reply = await change('/api/key', 'POST', { key });
+    if (reply) $('key').value = '';
+    saySaved(reply, text);
+}
+$('key-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const key = $('key').value.trim();
+    if (key) saveKey(key, 'Key saved'); else say('Paste your key first.', 'bad');
+});
+$('key-remove').addEventListener('click', () => saveKey('', 'Key removed'));
+
+// ---------- Updates ----------
+const NONE_RELEASED = 'No version has been released on GitHub yet, so there is nothing to update to.';
+function renderUpdate() {
+    const { latest, available, needs, problem, none_released } = state.update;
+    $('version').textContent = 'Version ' + state.version;
+    $('about').textContent = 'CryptoTicker ' + state.version;
+    $('install').hidden = !available || !!needs;
+    $('install').textContent = 'Install ' + latest;
+    $('update-note').textContent = updating ? 'Updating. The panel shows how far it is. Keep it plugged in.'
+        : available && needs ? `Version ${latest} is out, but it needs CircuitPython ${needs}. Install that from a computer first; the setup guide on GitHub explains how.`
+        : problem ? problem
+        : available ? `Version ${latest} is out. Your coins, settings and WiFi stay as they are.`
+        : none_released ? NONE_RELEASED
+        : latest ? 'This is the newest version.'
+        : 'The ticker looks for a new version once a day. It only installs one when you ask.';
+}
+$('check').addEventListener('click', async () => {
+    say('Looking for a new version\u2026');
+    const reply = await change('/api/update', 'POST', { install: false });
+    if (!reply) return;
+    const { latest, available, none_released } = reply.update;
+    say(available ? `Version ${latest} is out.` : none_released ? NONE_RELEASED : 'This is the newest version.', none_released ? '' : 'ok');
+});
+$('install').addEventListener('click', async () => {
+    const from = state.version;
+    say('Starting the update\u2026');
+    if (!await change('/api/update', 'POST', { install: true })) return;
+    updating = { from, since: Date.now() };
+    say('Updating. This takes a few minutes, and this page reloads when it is done. Keep the ticker plugged in.');
+    render();
+});
+
 $('reset').addEventListener('click', () => saveSettings(DEFAULTS, 'Settings are back to their defaults'));
 
 // ---------- Start ----------

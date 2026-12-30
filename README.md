@@ -1,222 +1,140 @@
-# Crypto Tracker for Adafruit Matrix Portal S3
+# CryptoTicker
 
-A CircuitPython application that displays cryptocurrency prices and 30-day price history graphs on a 64x64 RGB matrix panel, with a responsive web dashboard for managing tracked coins.
+A crypto price ticker for a 64x64 LED panel. It shows the price, the 24-hour change and a 30-day graph of each coin you choose, and you control it from a web page on your phone or computer.
 
-## Features
+![The dashboard, showing what is on the panel and the list of coins](docs/dashboard.png)
 
-- **Matrix Display**: Real-time cryptocurrency price display with beautiful line graphs
-- **Automatic Cycling**: Cycles through tracked coins every 30 seconds (adjustable)
-- **Web Dashboard**: Responsive web GUI that shows what's on the panel, with Prev/Next buttons, adding/removing coins and current prices
-- **Settings Page**: Change the graph color, time per coin and price interval from the browser
-- **30-Day History**: Fetches and displays historical price data from CoinGecko API
-- **Price Alerts**: 24-hour percentage change indicators (green for gains, red for losses)
-- **Persistent Configuration**: Coin selections and settings saved on the board
-- **Auto-Reconnect**: Automatic WiFi reconnection on connection loss
-- **Responsive Design**: Web dashboard works on desktop, tablet, and mobile devices
+- **Set up from your phone:** the ticker starts its own WiFi hotspot, so there is no file to edit
+- **Live view:** the dashboard shows what is on the panel, with Prev and Next buttons
+- **Any coin on CoinGecko:** add and remove coins from the dashboard
+- **Night hours:** dim the panel or turn it off at night
+- **Updates from the dashboard:** the ticker tells you when there is a new version and installs it when you ask
+- **No account needed:** prices come from CoinGecko's free service
 
-## Hardware Requirements
+## What you need
 
-- Adafruit Matrix Portal S3
-- 64x64 RGB LED Matrix Panel
-- USB-C power adapter
-- WiFi network connectivity
+- **[Adafruit Matrix Portal S3](https://www.adafruit.com/product/5778).** The code only runs on this board. Other ESP32 boards and the Raspberry Pi won't work.
+- **A 64x64 RGB LED panel with a HUB75 connector.** P2, P2.5 and P3 panels differ only in size.
+- **A 5V power supply that is strong enough for your panel.** Check your panel's own figures; [Waveshare's P3 panel](https://www.waveshare.com/rgb-matrix-p3-64x64.htm), for example, is rated 5V / 4A. Many USB chargers give 2A or less. Turning down the brightness also lowers the power it uses.
+- **2.4 GHz WiFi.** The board can't use 5 GHz networks.
+- **A USB-C data cable and a computer**, for the first installation only.
 
-## Installation
+## Build it
 
-1. [Install CircuitPython 9.2.7+ on your Matrix Portal S3](https://learn.adafruit.com/adafruit-matrixportal-s3/install-circuitpython) (Tested with 10.1.3 & 9.2.7)
-2. Download the Adafruit CircuitPython library bundle
-3. Copy required libraries to `/lib`:
-   - `adafruit_httpserver/` (all modules)
-   - `adafruit_requests.mpy`
-   - `adafruit_ntp.mpy`
-   - `adafruit_display_text/` (label module)
-4. Place these files on the root of your device:
-   - `code.py`
-   - `dashboard.html`
-   - `settings.toml` (update with your WiFi credentials)
-   - `coin_config.txt`
+**64x64 panels need one solder joint.** On the back of the Matrix Portal S3 is a jumper called "Address E Line". Join its middle pad to the pad marked **8** with a blob of solder. Some panels use **16** instead, so check your panel's datasheet. Without this the picture is garbled or half of the panel stays dark.
 
-## Configuration
+Then follow Adafruit's guide to [connect the panel's power and plug the board in](https://learn.adafruit.com/adafruit-matrixportal-s3/prep-the-matrixportal).
 
-### WiFi Setup (`settings.toml`)
+## Install
 
-```toml
-CIRCUITPY_WIFI_SSID = "Your WiFi SSID"
-CIRCUITPY_WIFI_PASSWORD = "Your WiFi Password"
+1. **Install CircuitPython 11.0.1** with [Adafruit's guide](https://learn.adafruit.com/adafruit-matrixportal-s3/install-circuitpython). The ticker was tested on 11.0.1 and 10.1.3. Afterwards a drive called `CIRCUITPY` appears on your computer.
+2. **Download `CryptoTicker-<version>.zip`** from the [latest release](https://github.com/MJD19994/CryptoTicker/releases/latest) and unzip it.
+3. **Copy everything in it to the `CIRCUITPY` drive**, replacing what is there. The libraries are included.
+4. **Press the reset button** on the board.
 
-# Optional: CircuitPython Web API (on port 8080)
-CIRCUITPY_WEB_API_PASSWORD = "passw0rd"
-CIRCUITPY_WEB_API_PORT = 8080
-```
+## Connect it to your WiFi
 
-### Tracked Coins (`coin_config.txt`)
+<img src="docs/setup.png" alt="The WiFi setup page on a phone" width="260" align="right">
 
-Format: `SYMBOL, coingecko_id`
+1. The panel shows the name and password of the ticker's own hotspot, for example `Ticker-4F2`. Join it with your phone.
+2. The setup page opens by itself. If it doesn't, open `http://192.168.4.1`.
+3. Choose your network, type its password and press **Connect**.
+4. The panel shows the address of your dashboard. Go back to your normal WiFi and open that address, or `http://cryptoticker.local`.
 
-Example (default):
-```
-BTC, bitcoin
-ETH, ethereum
-DOGE, dogecoin
-XRP, ripple
-```
+If your WiFi changes later, restart the ticker. When it can't find a network it knows, the hotspot comes back.
 
-**Common coin ID examples** (search [CoinGecko](https://www.coingecko.com) to find more IDs):
-- Bitcoin: `bitcoin`
-- Ethereum: `ethereum`
-- Cardano: `cardano`
-- Solana: `solana`
-- Polkadot: `polkadot`
-- Litecoin: `litecoin`
-- Uniswap: `uniswap`
-- Aave: `aave`
-- Yearn Finance: `yearn-finance`
-- Monero: `monero`
-- Chainlink: `chainlink`
-- Cosmos: `cosmos`
+You can also type your WiFi details into `settings.toml` on the drive instead.
 
-## Usage
+<br clear="right">
 
-1. **Power on the device** - It will connect to WiFi automatically
-2. **View on Matrix** - Prices cycle through automatically (every 30 seconds by default)
-3. **Access Dashboard** - Open your browser and go to `http://<device_ip>`
-   - Find your device IP in the serial console output
-   - Default: `http://192.168.1.218` (may vary on your network)
+## Use the dashboard
 
-### Dashboard Features
+**Coins** shows what is on the panel and your list of coins. To add one, type its symbol and its CoinGecko ID. The ID is on the coin's page at [coingecko.com](https://www.coingecko.com), listed as "API ID". A new coin appears on the panel once its graph has loaded.
 
-- **Panel View**: Shows what the matrix is showing right now
-- **Prev / Next**: Switch the matrix to another coin right away (coins whose graph hasn't loaded yet are skipped)
-- **Add a Coin**: Enter symbol (e.g., BTC) and CoinGecko ID (e.g., bitcoin)
-- **Remove Coin**: Click the × next to any tracked coin
-- **Refresh Prices**: Manually fetch latest price data
-- **Settings** (saved to `display_settings.json` on the board):
+**Settings:**
 
 | Setting | Default | Range |
 | --- | --- | --- |
 | Graph follows 24h color (off = always green) | On | On / Off |
 | Time on each coin | 30 seconds | 10 to 120 seconds |
+| Brightness | 100% | 5 to 100% |
+| Night hours | Off | Any start and end; off or dimmed |
+| Panel color order | Red, green, blue | All six orders |
 | Get new prices every | 8 minutes | 5 to 60 minutes |
+| CoinGecko key | None | Optional |
 
-The board can't save coins or settings while it's plugged into a computer. The dashboard warns you when that happens.
+Coins, settings and WiFi details are kept in the board's own memory. They survive restarts and updates.
 
-<img width="418" height="853" alt="Screenshot 2026-02-25 201215" src="https://github.com/user-attachments/assets/623a4a8c-6bec-408c-a805-6dec2594155a" />
+### Do I need a CoinGecko key?
 
-## API Endpoints
+No, but a free one makes prices more reliable, because without one you share CoinGecko's limits with others. Create a Demo key at [coingecko.com](https://www.coingecko.com/en/api/pricing) and paste it in Settings. It allows 10,000 calls a month, which is enough for 6 coins at the default 8 minutes. The dashboard shows how many calls your settings need.
 
-The web server provides JSON API endpoints:
+## Update it
 
-- `GET /api/coins` - Get list of tracked coins
-- `POST /api/coins` - Add a new coin
-  - Body: `{"symbol": "BTC", "id": "bitcoin"}`
-- `DELETE /api/coins/<symbol>` - Remove a coin
-- `GET /api/prices` - Get current prices and 24h changes
-- `POST /api/refresh` - Fetch new prices now
-- `GET /api/state` - Everything the dashboard shows: coins, prices, settings and what's on the panel
-- `POST /api/show` - Switch the panel to the next or previous coin
-  - Body: `{"step": 1}` or `{"step": -1}`
-- `POST /api/settings` - Change one or more settings
-  - Body: `{"graph_follows_change": true, "seconds_per_coin": 30, "price_minutes": 8}`
+The ticker asks GitHub once a day whether there is a new version. Open **Settings > Updates** to see it, and press **Install** when it suits you. It downloads and checks everything first, so a lost connection leaves the version you have in place. Your coins, settings and WiFi stay. Keep the ticker plugged in until it is back.
 
-## Data Source
+If an update needs a newer CircuitPython, the page says so. Install that as in step 1 above; you only need to do the WiFi setup again if the ticker asks for it.
 
-Price data is fetched from the **CoinGecko API** (free tier, no API key required).
+## When something is wrong
 
-- Current prices updated every 8 minutes (adjustable in Settings)
-- 30-day historical data updated once an hour per coin
-- Rate limiting: ~5 requests per minute recommended
+| Problem | Try this |
+| --- | --- |
+| The panel is garbled or half dark | Check the Address E solder joint, and whether your panel needs 8 or 16 |
+| Colors are wrong | Settings > Panel color order |
+| The panel flickers or the board restarts | Use a stronger power supply, or lower the brightness |
+| `cryptoticker.local` doesn't open | Use the IP address, which the panel shows for a few seconds after a restart |
+| "Use the board's own address" | Open the dashboard by its IP address or `.local` name, not by a name from your router |
+| Your network isn't in the list | It may be 5 GHz only. Turn on 2.4 GHz in your router |
+| "Loading graphs" for a long time | CoinGecko is limiting requests. Wait a few minutes, or add a key |
+| Night hours start at the wrong time | Open the dashboard once from a device in your own time zone |
 
-## Performance Notes
+For anything else, open an [issue](https://github.com/MJD19994/CryptoTicker/issues). Include the version at the bottom of the dashboard and what `http://<ticker's address>/api/log` shows.
 
-- Memory usage: ~2MB available for heap
-- Display refresh: 30 second intervals per coin (adjustable in Settings)
-- Web server polling: 0.1 second intervals during display
-- Matrix update rate: 125 Hz (built-in)
+## Advanced
 
-## Troubleshooting
+**`coin_config.txt`** holds the coins a new ticker starts with, one `SYMBOL, coingecko_id` per line. If you edit it later, it replaces the coins from the dashboard.
 
-**"Site unreachable"**
-- Check IP address in serial console
-- Ensure device is connected to WiFi
-- Try `http://192.168.1.218` (adjust IP for your network)
+**Two tickers** on one network: remove the `#` from `TICKER_NAME` in `settings.toml` and give each its own name.
 
-**"Read-only filesystem" errors**
-- Disconnect USB cable from computer
-- The filesystem becomes read-only when connected to CircuitPython editor
+**CircuitPython's file manager** lets you change files over WiFi. It is off, because anyone who knows its password can read every file on the drive. To turn it on, fill in your WiFi details, a password of your own and the port in `settings.toml`. Then open `http://<ticker's address>:8080`, leave the user name empty and type that password. It can't change files while the board is plugged into a computer.
 
-**Missing prices**
-- Check internet connectivity
-- May be rate-limited by CoinGecko API
-- Wait a few minutes before retrying
+### API
 
-**Can't find a coin's CoinGecko ID**
-- Go to https://www.coingecko.com and search for the coin
-- The URL slug is the CoinGecko ID (e.g., `coingecko.com/cryptocurrencies/**cardano**` → use `cardano`)
-- Add it to `coin_config.txt` with format: `SYMBOL, coingecko_id` (one coin per line)
-- Wait a few minutes before retrying
+Requests must be addressed to the ticker's IP address or `.local` name.
 
-**Matrix not displaying**
-- Verify GPIO pin configuration matches your setup
-- Check RGB matrix panel connections
-- See pin assignments in `code.py` lines 71-84
+| Request | Body | What it does |
+| --- | --- | --- |
+| `GET /api/state` | | Coins, prices, settings, version and what is on the panel |
+| `GET /api/prices` | | Prices and 24h changes |
+| `GET /api/coins` | | The coins |
+| `POST /api/coins` | `{"symbol": "SOL", "id": "solana"}` | Add a coin |
+| `DELETE /api/coins/<symbol>` | | Remove a coin |
+| `POST /api/show` | `{"step": 1}` or `{"step": -1}` | Next or previous coin |
+| `POST /api/refresh` | | Get new prices now |
+| `POST /api/settings` | `{"brightness": 40}` | Change one or more settings |
+| `POST /api/key` | `{"key": "..."}` | Save a CoinGecko key; empty removes it |
+| `POST /api/update` | `{"install": false}` | Look for a new version; `true` installs it |
+| `GET /api/log` | | The last 20 problems |
 
-### CircuitPython Version Compatibility
-
-This project is compatible with **CircuitPython 9.x and 10.x**. Tested with CircuitPython 10.1.3 and 9.2.7. If you encounter issues, try a stable release from [circuitpython.org/downloads](https://circuitpython.org/downloads/).
-
-## Project Structure
+### Files
 
 ```
-├── code.py                 # Main application
-├── dashboard.html          # Web GUI (separate from code)
-├── coin_config.txt         # Tracked coins configuration
-├── settings.toml           # WiFi and system settings
-├── lib/                    # Adafruit libraries
-│   ├── adafruit_httpserver/
-│   ├── adafruit_requests.mpy
-│   ├── adafruit_ntp.mpy
-│   └── adafruit_display_text/
-└── README.md              # This file
+boot.py             Puts updates in place when the board starts
+code.py             The ticker
+dashboard.html      The dashboard
+setup.html          The WiFi setup page
+coin_config.txt     Coins to start with
+settings.toml       Optional settings
+lib/                Adafruit's libraries
+tools/              For making a release; not needed on the board
 ```
 
-## Development
+### Make a release
 
-### Key Functions
+1. Change `VERSION` in `code.py`, and `CIRCUITPYTHON` in `tools/make_release.py` if this version needs a newer one. Commit and merge.
+2. Run `python tools/make_release.py`.
+3. Create a GitHub release with the tag `v<version>` on that commit, and attach the two files from `dist/`. Tickers offer it from then on.
 
-- `fetch_crypto_prices()` - Get current prices from CoinGecko
-- `fetch_price_history()` - Get 30-day historical data
-- `draw_price_history_graph()` - Render graph on matrix
-- `update_display()` - Update matrix with coin data
-- `setup_web_server()` - Initialize HTTP server with routes
-- `get_html_dashboard()` - Load web GUI from dashboard.html
+## Credits and license
 
-### Customization Ideas
-
-- Change coins displayed with coin_config.txt
-- Change the default settings (DEFAULT_SETTINGS in code.py)
-- Adjust graph height (GRAPH_HEIGHT variable)
-- Customize web dashboard colors in dashboard.html
-- Add price alerts or notifications
-
-## License
-
-MIT License - Feel free to modify and distribute
-
-## Credits
-
-Built with:
-- [CircuitPython](https://circuitpython.org/)
-- [Adafruit Libraries](https://github.com/adafruit)
-- [CoinGecko API](https://www.coingecko.com/api)
-
-## Support
-
-For issues, questions, or contributions, please open an issue on GitHub.
-
----
-
-**Happy tracking! 📊💰**
-
-
-
-
+MIT License, see [LICENSE](LICENSE). Prices and graphs are [powered by CoinGecko](https://www.coingecko.com). Built with [CircuitPython](https://circuitpython.org/); the files in `lib/` are Adafruit's libraries, also under the MIT License.

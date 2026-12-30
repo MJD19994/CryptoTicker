@@ -12,6 +12,11 @@ import framebufferio
 import os
 import rtc
 import json
+import sys
+import binascii
+import hashlib
+import microcontroller
+import storage
 from adafruit_ntp import NTP
 from adafruit_display_text import label
 from adafruit_display_shapes.line import Line
@@ -20,13 +25,15 @@ from adafruit_display_shapes.rect import Rect  # Required for our filled-graph d
 # Try to import httpserver, but make it optional
 try:
     from adafruit_httpserver import (
-        Server, Request, Response,
+        Server, Request, Response, Redirect,
         BAD_REQUEST_400, FORBIDDEN_403, NOT_FOUND_404, SERVICE_UNAVAILABLE_503,
     )
     HTTPSERVER_AVAILABLE = True
 except ImportError:
     HTTPSERVER_AVAILABLE = False
     print("Warning: adafruit_httpserver not available. Web GUI will be disabled.")
+
+VERSION = "1.0.0"  # shown at the bottom of the dashboard
 
 # ========= Global Configuration and Variables =========
 DATA_RANGE_DAYS = 30         # Historical data range in days
@@ -38,18 +45,33 @@ RATE_LIMIT_RETRIES = 2       # How many times to retry a request that got HTTP 4
 RATE_LIMIT_WAIT = 30         # Seconds to wait after the first 429 (doubles on the next one)
 RATE_LIMIT_MAX_WAIT = 60     # Never wait longer than this for a single retry
 MIN_REFRESH_INTERVAL = 60    # Dashboard "Refresh" won't refetch more often than this (CoinGecko rate limits)
-SETTINGS_FILE = "display_settings.json"  # Where the dashboard's Settings page is saved
+COINS_FILE = "coin_config.txt"  # Which coins to track, until they are changed on the dashboard
+BACKUP_FILE = "saved.json"      # Only used if the board's own memory can't be written, see save_all()
+UPDATE_CHECK_INTERVAL = 86400   # Look for a new version once a day
+SETUP_RETRY = 180            # During phone setup, try the saved WiFi again after this many quiet seconds
 
 # Settings that can be changed on the dashboard's Settings page. These are the
-# defaults; saved values are loaded from SETTINGS_FILE at startup.
+# defaults; saved values are loaded at startup.
 DEFAULT_SETTINGS = {
     "graph_follows_change": True,  # graph is green/red like the 24h change; False = always green
     "seconds_per_coin": 30,        # how long each coin stays on the panel
     "price_minutes": 8,            # fetch new prices this often
+    "brightness": 100,             # percent
+    "night": False,                # use night_brightness between night_start and night_end
+    "night_start": 22 * 60,        # minutes after midnight, local time
+    "night_end": 7 * 60,
+    "night_brightness": 0,         # percent; 0 = panel off
+    "time_zone": [],               # filled in by the dashboard, see local_minutes()
+    "color_order": "RGB",          # some panels have their color wires swapped
 }
 # Lowest and highest value allowed for each number setting. The price minimum
 # keeps the free CoinGecko API from rate limiting us.
-SETTING_LIMITS = {"seconds_per_coin": (10, 120), "price_minutes": (5, 60)}
+SETTING_LIMITS = {
+    "seconds_per_coin": (10, 120), "price_minutes": (5, 60),
+    "brightness": (5, 100), "night_brightness": (0, 100),
+    "night_start": (0, 1439), "night_end": (0, 1439),
+}
+COLOR_ORDERS = ("RGB", "RBG", "GRB", "GBR", "BRG", "BGR")
 
 # Global caches and states
 latest_prices = {}           # Holds current prices (and change) for each coin
@@ -64,36 +86,137 @@ refresh_requested = False    # set by the dashboard's Refresh button
 last_shown_sym = None        # coin most recently shown on the panel (the rotation carries on from it)
 shown_at = 0                 # monotonic time that coin went on the panel
 panel_message = []           # lines of text on the panel, or [] while it shows a coin
+panel_message_y = []         # where those lines go
 hist_last_updated = {}       # Records when historical data was last updated per coin
 pool = None                  # Socket pool (created after WiFi connects)
 requests = None              # HTTP requests session (created after WiFi connects)
 
+# ========= Saving =========
+# Everything changed from a phone or browser (WiFi, CoinGecko key, coins and
+# settings) is kept in the board's own small memory (microcontroller.nvm). Unlike
+# the CIRCUITPY drive, this code can write to it while a computer is plugged in.
+NVM_MARK = b"CTv1"  # followed by the length and CRC-32 (4 bytes each) of the JSON after it
+
+def write_drive(path, text):
+    """
+    Write a file on the CIRCUITPY drive. Returns True if it worked.
+    CircuitPython normally leaves the drive writable for a computer and
+    read-only for this code, so take it over for the moment of writing and hand
+    it back afterwards. That is refused while a computer has the drive open.
+    """
+    unlocked = False
+    try:
+        storage.remount("/", readonly=False)
+        unlocked = True
+    except Exception as e:
+        print(f"Drive not available for saving: {e}")
+    try:
+        with open(path, "w") as f:
+            f.write(text)
+        return True
+    except Exception as e:
+        print(f"Could not write {path}: {e}")
+        return False
+    finally:
+        if unlocked:
+            try:
+                storage.remount("/", readonly=True)
+            except Exception as e:
+                print(f"Could not hand the drive back: {e}")
+
+def write_nvm(text):
+    """Write to the board's own memory. Returns True if it reads back correctly."""
+    data = text.encode("utf-8")
+    data = NVM_MARK + len(data).to_bytes(4, "little") + binascii.crc32(data).to_bytes(4, "little") + data
+    try:
+        nvm = microcontroller.nvm
+        if len(data) >= len(nvm):  # the last byte is the update flag, see boot.py
+            print(f"Too much to save: {len(data)} bytes, room for {len(nvm) - 1}")
+            return False
+        nvm[0:len(data)] = data  # one assignment, because each one rewrites the flash
+        return bytes(nvm[0:len(data)]) == data
+    except Exception as e:
+        print(f"Could not write the board's memory: {e}")
+        return False
+
+def read_nvm():
+    nvm = microcontroller.nvm
+    if bytes(nvm[0:4]) != NVM_MARK:
+        raise ValueError("nothing saved yet")
+    size = int.from_bytes(nvm[4:8], "little")
+    data = bytes(nvm[12:12 + size]) if size < len(nvm) else b""
+    if binascii.crc32(data) != int.from_bytes(nvm[8:12], "little"):
+        raise ValueError("damaged")  # e.g. the power went while saving
+    return data.decode("utf-8")
+
+def read_backup():
+    with open(BACKUP_FILE, "r") as f:
+        return f.read()
+
+def load_saved():
+    """The newest saved copy, or {} on a new board."""
+    newest = {}
+    for read in (read_nvm, read_backup):
+        try:
+            data = json.loads(read())
+            if isinstance(data, dict) and data.get("count", 0) > newest.get("count", 0):
+                newest = data
+        except Exception as e:
+            print("Not loaded from", "memory:" if read is read_nvm else "the drive:", e)
+    return newest
+
+# "ssid" and "password" from the phone setup, "coingecko_key", "settings", and
+# "coins" with "coins_file" (see load_tracked_coins). The first three are never
+# sent to the dashboard.
+saved = load_saved()
+all_saved = True  # False while a change could not be saved
+
+def save_all():
+    """Save every change. Returns True if it will survive a restart."""
+    global all_saved
+    saved["count"] = saved.get("count", 0) + 1  # tells load_saved() which copy is newer
+    saved["settings"] = settings
+    saved["coins"] = [[symbol, coin_id] for symbol, coin_id in CRYPTO_SYMBOLS.items()]
+    saved["coins_file"] = coins_file_sum
+    text = json.dumps(saved)
+    all_saved = write_nvm(text) or write_drive(BACKUP_FILE, text)
+    print("Changes saved" if all_saved else "Changes NOT saved")
+    return all_saved
+
 # ========= Coin Configuration =============
+coins_file_sum = 0  # changes when somebody edits COINS_FILE
+
 def load_tracked_coins():
     """
-    Attempt to load a configuration file "coin_config.txt" that defines which coins to track.
-    Each non-blank, non-comment line should have two comma-separated values: SYMBOL, COIN_ID.
-    For example, a line might read: BTC, bitcoin
-    If the file cannot be read, a default dictionary is returned.
+    Returns {symbol: CoinGecko ID}. Coins changed on the dashboard are kept with
+    the other saved changes; COINS_FILE holds the coins to start with. If that
+    file is edited later, it wins again. Each line that isn't blank or a comment
+    has two comma-separated values, for example: BTC, bitcoin
     """
+    global coins_file_sum
     try:
-        with open("coin_config.txt", "r") as f:
-            lines = f.readlines()
-        coins = {}
-        for line in lines:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                parts = line.split(',')
-                if len(parts) == 2:
-                    symbol = parts[0].strip()
-                    coin_id = parts[1].strip()
-                    coins[symbol] = coin_id
-        if coins:
-            print("Loaded tracked coins:", coins)
-            return coins
+        with open(COINS_FILE, "r") as f:
+            text = f.read()
+        for c in text:
+            coins_file_sum = (coins_file_sum * 31 + ord(c)) & 0xFFFFFF
     except Exception as e:
-        print("Could not load coin_config.txt, using default coins. Error:", e)
-    return {"BTC": "bitcoin", "ETH": "ethereum", "XRP": "ripple"}
+        text = ""
+        print("Could not read", COINS_FILE, e)
+    if "coins" in saved and saved.get("coins_file") == coins_file_sum:
+        try:
+            coins = {symbol: coin_id for symbol, coin_id in saved["coins"]}
+            print("Loaded coins from the dashboard:", coins)
+            return coins  # may be empty, if every coin was removed
+        except Exception as e:
+            print("Ignoring saved coins:", e)
+    coins = {}
+    for line in text.split("\n"):
+        parts = line.strip().split(",")
+        if len(parts) == 2 and not parts[0].startswith("#"):
+            # Same form as coins added on the dashboard, which can then remove them
+            coins[parts[0].strip().upper()] = parts[1].strip().lower()
+    print("Loaded tracked coins:", coins)
+    return coins or {"BTC": "bitcoin", "ETH": "ethereum", "XRP": "ripple"}
 
 CRYPTO_SYMBOLS = load_tracked_coins()
 
@@ -108,31 +231,51 @@ def check_settings(data):
         if name not in data:
             continue
         value = data[name]
-        if isinstance(default, bool):
+        if name == "time_zone":
+            value = check_time_zone(value)
+        elif name == "color_order":
+            if value not in COLOR_ORDERS:
+                raise ValueError("color_order must be one of " + ", ".join(COLOR_ORDERS))
+        elif isinstance(default, bool):
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false")
         else:
             low, high = SETTING_LIMITS[name]
-            # True/False count as numbers in Python, so rule them out first
-            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            if not is_whole(value, low, high):
                 raise ValueError(f"{name} must be a whole number from {low} to {high}")
         checked[name] = value
     return checked
 
+def is_whole(value, low, high):
+    # True/False count as numbers in Python, so rule them out first
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+def check_time_zone(value):
+    """
+    The dashboard sends [[from, minutes], ...]: from each UTC time on, local
+    time is that many minutes ahead of UTC. Entries are in time order.
+    """
+    if not isinstance(value, list) or len(value) > 8:
+        raise ValueError("time_zone must be a short list")
+    previous = -1
+    for entry in value:
+        if (not isinstance(entry, list) or len(entry) != 2 or not is_whole(entry[0], 0, 1 << 40)
+                or not is_whole(entry[1], -900, 900) or entry[0] <= previous):
+            raise ValueError("time_zone entries must be [UTC seconds, minutes], in order")
+        previous = entry[0]
+    return value
+
 def load_settings():
-    """Read SETTINGS_FILE. Anything missing or invalid falls back to its default."""
+    """The saved settings. Anything missing or invalid falls back to its default."""
     loaded = dict(DEFAULT_SETTINGS)
-    try:
-        with open(SETTINGS_FILE, "r") as f:
-            data = json.loads(f.read())
+    data = saved.get("settings")
+    if isinstance(data, dict):
         for name in DEFAULT_SETTINGS:
             if name in data:
                 try:
                     loaded.update(check_settings({name: data[name]}))
                 except ValueError as e:
                     print("Ignoring saved setting:", e)
-    except Exception as e:
-        print("No saved settings, using defaults:", e)
     print("Settings:", loaded)
     return loaded
 
@@ -141,6 +284,69 @@ settings = load_settings()
 def price_interval():
     """Seconds between price fetches."""
     return settings["price_minutes"] * 60
+
+# ========= Clock, Brightness and Color Order =========
+time_synced = False
+next_time_sync = 0    # monotonic time of the next attempt to set the clock
+time_sync_tries = 0
+
+def local_minutes():
+    """
+    Minutes after midnight where the ticker is, or None if that isn't known yet.
+    The board only gets UTC from the internet. Your browser knows the time zone,
+    so the dashboard sends it along with the coming daylight saving changes.
+    """
+    if not time_synced or not settings["time_zone"]:
+        return None
+    now = time.time()
+    offset = settings["time_zone"][0][1]
+    for start, minutes in settings["time_zone"]:
+        if start <= now:
+            offset = minutes
+    return (now // 60 + offset) % 1440
+
+def is_night():
+    if not settings["night"]:
+        return False
+    now, start, end = local_minutes(), settings["night_start"], settings["night_end"]
+    if now is None:
+        return False
+    if start <= end:
+        return start <= now < end
+    return now >= start or now < end  # over midnight
+
+def wanted_look():
+    """
+    (brightness level, color order) the panel should have right now. The panel
+    itself can only be on or off, so dimming means drawing in darker colors. It
+    shows 16 steps per color (bit_depth 4), hence levels 0 (off) to 15.
+    """
+    percent = settings["night_brightness"] if is_night() else settings["brightness"]
+    level = max(1, int(percent * 15 / 100 + 0.5)) if percent else 0
+    return level, settings["color_order"]
+
+look = wanted_look()
+
+def panel_color(color):
+    """Turn a normal 0xRRGGBB color into the one to draw, given brightness and color order."""
+    level, order = look
+    parts = {"R": color >> 16 & 255, "G": color >> 8 & 255, "B": color & 255}
+    drawn = 0
+    for name in order:
+        drawn = drawn << 8 | parts[name] * level // 15
+    return drawn
+
+def update_look():
+    """Redraw the panel if its brightness or color order should change (night starts, a new setting)."""
+    global look
+    if wanted_look() == look:
+        return
+    look = wanted_look()
+    print("Panel brightness level and color order:", look)
+    if panel_message:
+        display_message(panel_message, panel_message_y)
+    else:
+        redraw_current_coin()
 
 # ========= Matrix Setup =========
 displayio.release_displays()
@@ -163,27 +369,25 @@ matrix = rgbmatrix.RGBMatrix(
 display = framebufferio.FramebufferDisplay(matrix, auto_refresh=True)
 
 # ========= WiFi and Initial Display Setup =========
-ssid = os.getenv("CIRCUITPY_WIFI_SSID")
-password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
-
 def display_message(messages, y_positions):
-    global panel_message
+    global panel_message, panel_message_y
     display_group = displayio.Group()
     for index, message in enumerate(messages):
-        message_label = label.Label(terminalio.FONT, text=message, color=0xFFFFFF, x=0, y=y_positions[index])
+        message_label = label.Label(terminalio.FONT, text=message, color=panel_color(0xFFFFFF), x=0, y=y_positions[index])
         display_group.append(message_label)
     display.root_group = display_group
     panel_message = messages
+    panel_message_y = y_positions
 
 # ========= HTML Dashboard =========
-def get_html_dashboard():
-    """Load and return the HTML dashboard from file."""
+def get_page(name):
+    """Load and return a web page from file."""
     try:
-        with open("dashboard.html", "r") as f:
+        with open(name, "r") as f:
             return f.read()
     except Exception as e:
-        print(f"Error loading dashboard.html: {e}")
-        return "<h1>Error loading dashboard</h1>"
+        print(f"Error loading {name}: {e}")
+        return f"<h1>{name} is missing from the board</h1>"
 
 # ========= Web Server Setup =========
 web_server = None
@@ -208,17 +412,24 @@ def json_error(request, message, status):
 def is_our_address(host):
     """
     True if the Host header names this board: its IP address (optionally with
-    :80) or its .local name. A web page can point its own domain name at the
+    :80) or one of its .local names. A web page can point its own domain name at the
     board's IP ("DNS rebinding"); its requests then carry that domain as the
     Host, so checking Host stops it reading or changing anything.
     """
     host = (host or "").lower()
+    if host.endswith(":80"):
+        host = host[:-3]
+    if dashboard_name and host.endswith(".local"):
+        # With two tickers on one network, the second becomes "cryptoticker-2.local"
+        name = host[:-6]
+        if name == dashboard_name or (name.startswith(dashboard_name + "-")
+                                      and name[len(dashboard_name) + 1:].isdigit()):
+            return True
     allowed = []
     if server_ip:
-        allowed += [server_ip, server_ip + ":80"]
+        allowed.append(server_ip)
     try:
-        name = str(wifi.radio.hostname).lower() + ".local"
-        allowed += [name, name + ":80"]
+        allowed.append(str(wifi.radio.hostname).lower() + ".local")
     except Exception:
         pass
     return host in allowed
@@ -275,6 +486,8 @@ def get_state():
         }
     else:
         panel = {"message": panel_message}
+    panel["off"] = look[0] == 0
+    panel["night"] = is_night()
     age = None
     if last_price_fetch_ok is not None:
         age = int(time.monotonic() - last_price_fetch_ok)
@@ -285,6 +498,19 @@ def get_state():
         "price_age": age,
         "fetch_count": fetch_count,
         "fetch_ok": fetch_ok,
+        "version": VERSION,
+        "name": dashboard_name + ".local" if dashboard_name else None,
+        "ip": server_ip,
+        "clock": local_minutes(),
+        "has_key": bool(saved.get("coingecko_key")),
+        "key_rejected": key_rejected,
+        "update": {
+            "latest": latest_version,
+            "none_released": nothing_released,
+            "available": is_update_available(),
+            "needs": update_needs,
+            "problem": saved.get("update_problem") or update_check_failed,
+        },
     }
 
 def state_response(request, message=None):
@@ -311,7 +537,7 @@ def setup_web_server():
         @own_address_only
         def serve_index(request):
             """Serve the main HTML dashboard."""
-            html = get_html_dashboard()
+            html = get_page("dashboard.html")
             return Response(request, html, content_type='text/html')
         
         @web_server.route("/api/state", methods=["GET"])
@@ -354,11 +580,77 @@ def setup_web_server():
                 next_fetch_at = last_price_fetch_ok + price_interval()
             if settings["graph_follows_change"] != old["graph_follows_change"]:
                 redraw_current_coin()
+            update_look()
             message = "Saved"
             # Skip the write if nothing changed, unless an earlier save failed
-            if (settings != old or not settings_saved) and not save_settings():
+            if (settings != old or not all_saved) and not save_all():
                 message += SAVE_FAILED_NOTE
             return state_response(request, message)
+
+        @web_server.route("/api/key", methods=["POST"])
+        @same_site_only
+        def api_key(request):
+            """Save your own CoinGecko key, or remove it with an empty one."""
+            global key_rejected
+            try:
+                key = str(json.loads(request.body.decode("utf-8")).get("key") or "").strip()
+            except Exception:
+                return json_error(request, "Missing key", BAD_REQUEST_400)
+            if key:
+                if len(key) > 80 or not all(c.isalpha() or c.isdigit() or c in "-_" for c in key):
+                    return json_error(request, "That doesn't look like a CoinGecko key", BAD_REQUEST_400)
+                problem = test_coingecko_key(key)
+                if problem:
+                    return json_error(request, problem, SERVICE_UNAVAILABLE_503)
+                saved["coingecko_key"] = key
+            else:
+                saved.pop("coingecko_key", None)
+            key_rejected = False
+            message = "Saved"
+            if not save_all():
+                message += SAVE_FAILED_NOTE
+            return state_response(request, message)
+
+        @web_server.route("/api/update", methods=["POST"])
+        @same_site_only
+        def api_update(request):
+            """{"install": false} looks for a new version, true installs it (after a restart)."""
+            global restart_requested
+            try:
+                install = json.loads(request.body.decode("utf-8")).get("install")
+            except Exception:
+                install = None
+            if install not in (True, False):
+                return json_error(request, "install must be true or false", BAD_REQUEST_400)
+            if requests is None:
+                return json_error(request, "No network connection", SERVICE_UNAVAILABLE_503)
+            saved.pop("update_problem", None)
+            if not install or not is_update_available():
+                check_for_update()
+            if update_check_failed:
+                return json_error(request, update_check_failed, SERVICE_UNAVAILABLE_503)
+            if not install:
+                return state_response(request)
+            if nothing_released:
+                return json_error(request, "No version has been released on GitHub yet", BAD_REQUEST_400)
+            if not is_update_available():
+                return json_error(request, "This is already the newest version", BAD_REQUEST_400)
+            if update_needs:
+                return json_error(request, f"This update needs CircuitPython {update_needs}", BAD_REQUEST_400)
+            if "boot.py" not in os.listdir("/"):
+                return json_error(request, "boot.py is missing from the board, so it can't update itself. "
+                                           "Copy it there from the download", BAD_REQUEST_400)
+            save_all()  # boot.py ignores the flag unless there are saved changes too
+            microcontroller.nvm[UPDATE_FLAG] = 1
+            restart_requested = True
+            return state_response(request, "Restarting to update")
+
+        @web_server.route("/api/log", methods=["GET"])
+        @own_address_only
+        def api_log(request):
+            """The most recent problems, to help find out what went wrong."""
+            return Response(request, json.dumps({"version": VERSION, "errors": recent_errors}),
+                            content_type='application/json')
 
         @web_server.route("/api/coins", methods=["GET"])
         @own_address_only
@@ -402,7 +694,7 @@ def setup_web_server():
                 CRYPTO_SYMBOLS[symbol] = coin_id
                 latest_prices[symbol] = price_info
                 message = f"Added {symbol}"
-                if not save_coin_config():
+                if not save_all():
                     message += SAVE_FAILED_NOTE
                 return state_response(request, message)
             except Exception as e:
@@ -424,7 +716,7 @@ def setup_web_server():
                     del last_displayed_graphs[symbol]
                 hist_last_updated.pop(symbol, None)
                 message = f"Removed {symbol}"
-                if not save_coin_config():
+                if not save_all():
                     message += SAVE_FAILED_NOTE
                 return state_response(request, message)
             else:
@@ -478,6 +770,27 @@ def setup_web_server():
         return False
 
 server_ip = None  # IP address the web server is currently listening on
+mdns_server = None
+dashboard_name = None  # "cryptoticker" once cryptoticker.local works
+
+def start_mdns():
+    """Let the dashboard also be opened as http://cryptoticker.local"""
+    global mdns_server, dashboard_name
+    if mdns_server is not None:
+        return
+    # TICKER_NAME in settings.toml gives a second ticker its own name
+    name = "".join(c for c in (os.getenv("TICKER_NAME") or "cryptoticker").lower()
+                   if c in "abcdefghijklmnopqrstuvwxyz0123456789-")
+    mdns_server = False  # try once; the IP address works regardless
+    try:
+        import mdns
+        mdns_server = mdns.Server(wifi.radio)
+        mdns_server.hostname = name
+        dashboard_name = name
+        mdns_server.advertise_service(service_type="_http", protocol="_tcp", port=80)
+        print(f"Dashboard name: http://{name}.local")
+    except Exception as e:
+        print(f"Dashboard name not fully set up: {e}")
 
 def start_web_server():
     """
@@ -512,6 +825,9 @@ def poll_web_server():
             web_server.poll()
         except Exception as e:
             print(f"Web server poll error: {e}")
+    if restart_requested:
+        time.sleep(1)  # let the reply reach the browser
+        microcontroller.reset()
 
 def wait_and_poll(seconds, stop_on_refresh=False):
     """
@@ -521,6 +837,7 @@ def wait_and_poll(seconds, stop_on_refresh=False):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         poll_web_server()
+        update_look()
         if stop_on_refresh and refresh_requested:
             return
         time.sleep(0.1)
@@ -534,70 +851,46 @@ def wait_for_coin_turn():
     """
     while time.monotonic() - shown_at < settings["seconds_per_coin"]:
         poll_web_server()
+        update_look()
         if refresh_requested or panel_message:
             return
         time.sleep(0.1)
 
-# CircuitPython can't write its own files while a computer has the
-# CIRCUITPY drive mounted over USB, so changes then last only until a restart
-SAVE_FAILED_NOTE = (". This works now, but it will be lost when the board restarts, "
-                    "because the board can't save while it's plugged into a computer.")
-
-def save_coin_config():
-    """Save current coin configuration to coin_config.txt"""
-    try:
-        with open("coin_config.txt", "w") as f:
-            for symbol, coin_id in CRYPTO_SYMBOLS.items():
-                f.write(f"{symbol}, {coin_id}\n")
-        print("Coin configuration saved to coin_config.txt")
-        return True
-    except Exception as e:
-        print(f"Error saving coin config: {e}")
-        return False
-
-settings_saved = True  # False while SETTINGS_FILE is behind the settings in use
-
-def save_settings():
-    """Save the current settings to SETTINGS_FILE. Returns True if it worked."""
-    global settings_saved
-    try:
-        with open(SETTINGS_FILE, "w") as f:
-            f.write(json.dumps(settings))
-        print("Settings saved:", settings)
-        settings_saved = True
-    except Exception as e:
-        print(f"Error saving settings: {e}")
-        settings_saved = False
-    return settings_saved
-
+# Both ways of saving failed, see save_all()
+SAVE_FAILED_NOTE = ". This works now, but the board couldn't save it, so it will be lost when the board restarts."
 
 # ========= Network Context & Time Synchronization =========
-time_synced = False
-
 def synchronize_time():
-    for attempt in range(3):
-        try:
-            print("Attempting to synchronize time via NTP...")
-            ntp = NTP(pool, server="time.google.com")
-            rtc.RTC().datetime = ntp.datetime
-            print(f"System time synchronized: {time.localtime()}")
-            return True
-        except Exception as e:
-            msg = f"NTP sync attempt {attempt+1} failed: {e}"
-            print(msg)
-            time.sleep(5)
-    print("Failed to synchronize time after 3 attempts.")
-    return False
+    """
+    Set the clock (UTC) from the internet, then again once a day. Only night
+    hours and the error log need it, so it never holds up the prices: one short
+    try at a time, even on networks that block time servers.
+    """
+    global time_synced, next_time_sync, time_sync_tries
+    if time.monotonic() < next_time_sync:
+        return
+    try:
+        rtc.RTC().datetime = NTP(pool, server="time.google.com", socket_timeout=3).datetime
+        time_synced = True
+        time_sync_tries = 0
+        next_time_sync = time.monotonic() + 86400
+        print(f"System time synchronized: {time.localtime()}")
+    except Exception as e:
+        time_sync_tries += 1
+        next_time_sync = time.monotonic() + (30 if time_sync_tries < 3 else 600)
+        print(f"Could not set the clock: {e}")
 
 # ========= Extra Helper Functions =========
+recent_errors = []  # the last few problems, newest last; see /api/log
+
 def log_error(error_str):
+    """Keep it in memory only: a log file would slowly fill the drive."""
     lt = time.localtime()
-    timestamp = f"{lt.tm_year}-{lt.tm_mon:02d}-{lt.tm_mday:02d} {lt.tm_hour:02d}:{lt.tm_min:02d}:{lt.tm_sec:02d}"
-    try:
-        with open("error_log.txt", "a") as logfile:
-            logfile.write(f"[{timestamp}] {error_str}\n")
-    except Exception as e:
-        print(f"File logging failed: {e}")
+    timestamp = f"{lt.tm_year}-{lt.tm_mon:02d}-{lt.tm_mday:02d} {lt.tm_hour:02d}:{lt.tm_min:02d}:{lt.tm_sec:02d} UTC"
+    print(error_str)
+    recent_errors.append(f"[{timestamp}] {error_str}")
+    if len(recent_errors) > 20:
+        recent_errors.pop(0)
 
 def verify_internet_connectivity():
     try:
@@ -617,6 +910,34 @@ def log_signal_strength():
     except Exception as e:
         log_error(f"Error logging connection details: {e}")
 
+def make_pool():
+    """Created once; the pool stays valid across reconnects."""
+    global pool
+    if pool is None:
+        pool = socketpool.SocketPool(wifi.radio)
+
+def saved_networks():
+    """WiFi networks to try as (name, password): the one from the phone setup, then settings.toml."""
+    networks = []
+    if saved.get("ssid"):
+        networks.append((saved["ssid"], saved.get("password") or ""))
+    name = os.getenv("CIRCUITPY_WIFI_SSID")
+    if name and name not in ("YOURWIFINETWORKSSID", "Your WiFi SSID"):
+        networks.append((name, os.getenv("CIRCUITPY_WIFI_PASSWORD") or ""))
+    return networks
+
+def connect_saved_wifi():
+    """Join the first saved network that works. Returns True if connected."""
+    for name, password in saved_networks():
+        try:
+            print(f"Connecting to WiFi: {name}")
+            wifi.radio.connect(name, password)
+            print(f"Connected! IP address: {wifi.radio.ipv4_address}")
+            return True
+        except Exception as e:
+            log_error(f"WiFi connect to {name} failed: {e}")
+    return False
+
 def ensure_network():
     """
     Make sure WiFi is up and everything that depends on it exists.
@@ -624,32 +945,27 @@ def ensure_network():
     so a board that booted without WiFi recovers once the network returns.
     Returns True when the network is usable.
     """
-    global pool, requests, time_synced
-    if not wifi.radio.connected:
-        try:
-            print(f"Connecting to WiFi SSID: {ssid}")
-            wifi.radio.connect(ssid, password)
-            print(f"Connected! IP address: {wifi.radio.ipv4_address}")
-        except Exception as e:
-            log_error(f"WiFi connect failed: {e}")
-            return False
-    if pool is None:
-        # Created once; the pool stays valid across reconnects
-        pool = socketpool.SocketPool(wifi.radio)
+    global requests
+    if not wifi.radio.connected and not connect_saved_wifi():
+        return False
+    make_pool()
+    if requests is None:
         requests = adafruit_requests.Session(pool, ssl.create_default_context())
     if web_server is None and HTTPSERVER_AVAILABLE:
         setup_web_server()
     start_web_server()  # no-op unless the server isn't running on the current IP
-    if not time_synced:
-        time_synced = synchronize_time()
+    start_mdns()
+    synchronize_time()
     return True
 
 def monitor_wifi_connection():
     """Reconnect if WiFi or internet access was lost. Returns True if online."""
     try:
-        if wifi.radio.connected and requests is not None and not verify_internet_connectivity():
+        # Only worth testing if the last price download failed
+        if (wifi.radio.connected and requests is not None and fetch_count and not fetch_ok
+                and not verify_internet_connectivity()):
             print("Internet access lost. Reconnecting WiFi...")
-            wifi.radio.connect(ssid, password)
+            connect_saved_wifi()
         if ensure_network():
             print(f"WiFi is stable. IP: {wifi.radio.ipv4_address}")
             return True
@@ -680,6 +996,40 @@ def set_history_range(days):
     DATA_RANGE_DAYS = days
     print(f"Historical data range set to {DATA_RANGE_DAYS} days.")
 
+key_rejected = False  # True if CoinGecko stopped accepting the saved key
+
+def coingecko_get(url, timeout):
+    """GET a CoinGecko URL, with your own key if you saved one on the Settings page."""
+    global key_rejected
+    key = saved.get("coingecko_key")
+    if key and not key_rejected:
+        response = requests.get(url, headers={"x-cg-demo-api-key": key}, timeout=timeout)
+        if response.status_code != 401:
+            return response
+        response.close()
+        key_rejected = True  # the Settings page says so; carry on without it
+        log_error("CoinGecko did not accept the saved key, continuing without it")
+    return requests.get(url, timeout=timeout)
+
+def test_coingecko_key(key):
+    """Returns None if CoinGecko accepts the key, or what to tell the user."""
+    if requests is None:
+        return "The board has no network connection right now"
+    try:
+        response = requests.get("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+                                headers={"x-cg-demo-api-key": key}, timeout=10)
+        status = response.status_code
+        response.close()
+    except Exception as e:
+        return f"Could not reach CoinGecko ({e})"
+    if status == 200:
+        return None
+    if status == 429:
+        return "CoinGecko is limiting requests right now. Try again in a minute or two"
+    if status in (400, 401, 403):
+        return "CoinGecko didn't accept this key. It has to be a free Demo key"
+    return f"CoinGecko returned an error (HTTP {status}). Try again shortly"
+
 def api_get_json(url):
     """
     GET a CoinGecko URL and return the parsed JSON.
@@ -690,7 +1040,7 @@ def api_get_json(url):
     if requests is None:
         raise Exception("No network")
     for attempt in range(RATE_LIMIT_RETRIES + 1):
-        response = requests.get(url, timeout=15)
+        response = coingecko_get(url, 15)
         try:
             status = response.status_code
             if status == 200:
@@ -751,7 +1101,7 @@ def fetch_single_price(coin_id):
         return "The board has no network connection right now"
     try:
         url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd&include_24hr_change=true"
-        response = requests.get(url, timeout=10)
+        response = coingecko_get(url, 10)
         try:
             status = response.status_code
             data = response.json() if status == 200 else None
@@ -801,6 +1151,143 @@ def fetch_crypto_prices():
         print(f"Error fetching current prices: {e}")
         return None
 
+# ========= Updates =========
+# A release on GitHub carries update.json (made by tools/make_release.py) with the
+# version and the size and SHA-256 of every app file. The files themselves come
+# from the release's tag. Coins, WiFi and settings are not app files.
+REPO = "MJD19994/CryptoTicker"
+UPDATE_INFO_URL = f"https://github.com/{REPO}/releases/latest/download/update.json"
+UPDATE_FILE_URL = f"https://raw.githubusercontent.com/{REPO}/v%s/%s"
+UPDATE_LIST = "update_files.txt"                   # read by boot.py
+UPDATE_FLAG = len(microcontroller.nvm) - 1         # see boot.py
+
+next_update_check = 0       # monotonic time
+latest_version = None       # newest release, once it has been looked up
+nothing_released = False    # the lookup worked, but GitHub has no release to offer
+update_needs = None         # CircuitPython version it needs, if this board's is older
+update_check_failed = None  # why the last check didn't work
+restart_requested = False
+
+def version_number(text):
+    """'1.10.2' as (1, 10, 2), to compare. Raises ValueError for anything else."""
+    return tuple(int(part) for part in text.split("."))
+
+def is_update_available():
+    return latest_version is not None and version_number(latest_version) > version_number(VERSION)
+
+def get_update_info():
+    """The latest release's update.json, or None if nothing was released yet."""
+    response = requests.get(UPDATE_INFO_URL, timeout=15)
+    try:
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise ValueError(f"GitHub returned an error (HTTP {response.status_code})")
+        info = response.json()
+    finally:
+        response.close()
+    version_number(info["version"])
+    version_number(info["circuitpython"])
+    for path in info["files"]:
+        # Only app files, so a mistake in a release can't touch anything else
+        if path.startswith("/") or ".." in path or path.split(".")[-1] not in ("py", "html", "mpy"):
+            raise ValueError(f"Unexpected file {path}")
+    return info
+
+def check_for_update():
+    """Look up the newest version. Never installs anything."""
+    global next_update_check, latest_version, nothing_released, update_needs, update_check_failed
+    next_update_check = time.monotonic() + UPDATE_CHECK_INTERVAL
+    try:
+        info = get_update_info()
+        latest_version = info["version"] if info else None
+        nothing_released = info is None
+        update_needs = None
+        if info and version_number(info["circuitpython"]) > tuple(sys.implementation.version[:3]):
+            update_needs = info["circuitpython"]
+        update_check_failed = None
+    except Exception as e:
+        next_update_check = time.monotonic() + 3600
+        update_check_failed = f"Couldn't check for updates ({e})"
+        log_error(update_check_failed)
+
+def sha256_of(path):
+    """Hex SHA-256 of a file, or None if there is no such file."""
+    digest = hashlib.new("sha256")
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(2048)
+                if not chunk:
+                    return binascii.hexlify(digest.digest()).decode()
+                digest.update(chunk)
+    except OSError:
+        return None
+
+def install_update():
+    """
+    Download every app file that changed as *.new, check each one, and only
+    then list them for boot.py to put in place. Any problem before that leaves
+    the current version untouched. Raises an exception if it didn't work.
+    """
+    info = get_update_info()
+    if not info or version_number(info["version"]) <= version_number(VERSION):
+        raise ValueError("there is no newer version")
+    if version_number(info["circuitpython"]) > tuple(sys.implementation.version[:3]):
+        raise ValueError(f"it needs CircuitPython {info['circuitpython']}")
+    changed = [path for path, (size, digest) in info["files"].items() if sha256_of(path) != digest]
+    changed.sort(key=lambda path: path == "boot.py")  # boot.py last: it does the swapping
+    drive = os.statvfs("/")
+    if sum(info["files"][path][0] for path in changed) + 20000 > drive[0] * drive[3]:
+        raise ValueError("the drive is too full")
+    for number, path in enumerate(changed):
+        display_message(["Updating", f"{number + 1} of {len(changed)}", "Keep me", "plugged in"], [6, 21, 40, 55])
+        folder = ""
+        for part in path.split("/")[:-1]:
+            folder += part
+            try:
+                os.mkdir(folder)
+            except OSError:
+                pass  # already there
+            folder += "/"
+        print(f"Downloading {path}")
+        response = requests.get(UPDATE_FILE_URL % (info["version"], path), timeout=15)
+        try:
+            if response.status_code != 200:
+                raise ValueError(f"{path}: HTTP {response.status_code}")
+            with open(path + ".new", "wb") as f:
+                for chunk in response.iter_content(2048):
+                    f.write(chunk)
+        finally:
+            response.close()
+        if sha256_of(path + ".new") != info["files"][path][1]:
+            raise ValueError(f"{path} didn't arrive complete")
+    with open(UPDATE_LIST + ".tmp", "w") as f:
+        f.write("\n".join(changed))
+    os.sync()
+    os.rename(UPDATE_LIST + ".tmp", UPDATE_LIST)  # from here on boot.py finishes the job
+    os.sync()
+
+def update_after_restart():
+    """Second half of the dashboard's Install button. Always ends in a restart."""
+    microcontroller.nvm[UPDATE_FLAG] = 0  # one try, so a problem can't repeat forever
+    display_message(["Updating"], [24])
+    try:
+        for leftover in (UPDATE_LIST + ".tmp",):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        if not ensure_network():
+            raise ValueError("no WiFi")
+        install_update()
+        saved.pop("update_problem", None)
+    except Exception as e:
+        print(f"Update failed: {e}")
+        saved["update_problem"] = f"The update didn't work: {e}. Your ticker still runs version {VERSION}."
+    save_all()
+    microcontroller.reset()
+
 # ========= Graph Drawing Functions =========
 GREEN = 0x00FF00
 RED = 0xFF0000
@@ -837,6 +1324,7 @@ def draw_price_history_graph(prices, symbol, graph_color=GREEN):
         return None
 
     graph_group = displayio.Group()
+    drawn_color = panel_color(graph_color)
     heights = []  # sent to the dashboard so it can show the same graph
     # For every x coordinate from 0 to 63, interpolate a y coordinate based on the smoothed data.
     for x in range(64):
@@ -850,7 +1338,7 @@ def draw_price_history_graph(prices, symbol, graph_color=GREEN):
             interp_val = smoothed_values[i] * (1 - frac) + smoothed_values[i + 1] * frac
         y = int(63 - (interp_val * GRAPH_HEIGHT))
         height = 63 - y + 1
-        r = Rect(x, y, 1, height, fill=graph_color)
+        r = Rect(x, y, 1, height, fill=drawn_color)
         graph_group.append(r)
         heights.append(height)
     print(f"Filled area graph for {symbol} drawn successfully.")
@@ -912,6 +1400,7 @@ def update_display(symbol, current, history):
     # (Prices update more often than the hourly history, so checking just the
     # history used to leave a stale price on screen for up to an hour.)
     if (cached and cached["history"] is history and cached["color"] == graph_color
+            and cached["look"] == look
             and cached["price"] == price_val and cached["change"] == change_val):
         print(f"No changes in data for {symbol}. Updating display focus.")
         display.root_group = cached["group"]
@@ -936,9 +1425,9 @@ def update_display(symbol, current, history):
         change_x = len(symbol) * CHAR_WIDTH + 2
     change_x = min(change_x, 64 - change_width)
     max_symbol_chars = change_x // CHAR_WIDTH
-    symbol_label = label.Label(terminalio.FONT, text=symbol[:max_symbol_chars], color=0xFFFFFF, x=0, y=8)
-    change_label = label.Label(terminalio.FONT, text=change_text, color=change_color, x=change_x, y=8)
-    price_label = label.Label(terminalio.FONT, text=format_price(price_val), color=0xFFFFFF, x=0, y=24)
+    symbol_label = label.Label(terminalio.FONT, text=symbol[:max_symbol_chars], color=panel_color(0xFFFFFF), x=0, y=8)
+    change_label = label.Label(terminalio.FONT, text=change_text, color=panel_color(change_color), x=change_x, y=8)
+    price_label = label.Label(terminalio.FONT, text=format_price(price_val), color=panel_color(0xFFFFFF), x=0, y=24)
     display_group = displayio.Group()
     display_group.append(symbol_label)
     display_group.append(change_label)
@@ -948,7 +1437,8 @@ def update_display(symbol, current, history):
     panel_message = []
     last_displayed_graphs[symbol] = {"group": display_group, "history": history,
                                      "price": price_val, "change": change_val,
-                                     "color": graph_color, "heights": heights}
+                                     "color": graph_color, "heights": heights,
+                                     "look": look}
     print(f"Display updated for {symbol}.")
     return True
 
@@ -1017,28 +1507,229 @@ def leave_panel(symbol):
         last_shown_sym = None
         display_message(["Waiting", "for data"], [16, 32])
 
+# ========= WiFi Setup From a Phone =========
+def scan_networks():
+    """Names of the WiFi networks in range, strongest first."""
+    found = {}
+    try:
+        for network in wifi.radio.start_scanning_networks():
+            if network.ssid:
+                found[network.ssid] = max(network.rssi, found.get(network.ssid, -999))
+    except Exception as e:
+        print(f"WiFi scan failed: {e}")
+    finally:
+        wifi.radio.stop_scanning_networks()
+    return sorted(found, key=lambda name: -found[name])[:20]
+
+def dns_reply(query, address):
+    """
+    Answer any "where is this website?" question with the board's own address.
+    That is what makes a phone open the setup page by itself.
+    """
+    end = 12
+    while query[end]:  # skip the name, stored as length + letters
+        end += query[end] + 1
+    end += 5           # its closing zero, the type and the class
+    wants_ipv4 = query[end - 4] == 0 and query[end - 3] == 1
+    reply = bytes(query[:2]) + b"\x84\x00\x00\x01\x00" + (b"\x01" if wants_ipv4 else b"\x00") + b"\x00\x00\x00\x00"
+    reply += bytes(query[12:end])
+    if wants_ipv4:
+        reply += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x05\x00\x04" + bytes(int(n) for n in address.split("."))
+    return reply
+
+def wifi_problem(error):
+    """Explain a failed WiFi connection in words that help."""
+    text = str(error).lower()
+    if "auth" in text or "password" in text:
+        return "That password didn't work. Check it and try again."
+    if "no network" in text:
+        return "The ticker couldn't find that network. It can only use 2.4 GHz WiFi."
+    return f"The ticker couldn't connect ({error}). Check the password and try again."
+
+def new_hotspot_password():
+    """
+    10 random characters, which is what fits on one line of the panel. No 0/o or
+    1/i/l, which look alike there, and no capitals, which are a nuisance on a phone.
+    """
+    letters = "abcdefghjkmnpqrstuvwxyz23456789"
+    password = ""
+    while len(password) < MAX_TEXT_CHARS:
+        number = os.urandom(1)[0]
+        if number < 248:  # 8 x 31, so that every character is equally likely
+            password += letters[number % 31]
+    return password
+
+def run_wifi_setup():
+    """
+    Start a WiFi hotspot with a page to choose your network and type its
+    password, for a board that can't get online. Its name and password are on
+    the panel. Returns once the board is connected. A saved network is retried
+    now and then, for when the router was only slow to start.
+    """
+    make_pool()
+    networks = scan_networks()
+    hotspot = "Ticker-" + ("%02X%02X" % tuple(wifi.radio.mac_address[-2:]))[-3:]  # 10 characters fit the panel
+    hotspot_password = new_hotspot_password()
+    wifi.radio.start_ap(hotspot, hotspot_password)
+    try:
+        wifi.radio.start_dhcp_ap()  # hands addresses to phones
+    except Exception as e:
+        print(f"DHCP already running: {e}")
+    for _ in range(20):
+        if wifi.radio.ipv4_address_ap:
+            break
+        time.sleep(0.1)
+    address = str(wifi.radio.ipv4_address_ap)
+    print(f"WiFi setup: hotspot {hotspot}, page http://{address}")
+
+    # What the page shows: "waiting", "connecting", "failed" or "connected"
+    progress = {"status": "waiting", "message": "", "networks": networks}
+    chosen = []  # the network and password typed on the page
+    last_request = [time.monotonic()]
+
+    server = Server(pool, debug=False)
+
+    @server.route("/")
+    def setup_page(request):
+        last_request[0] = time.monotonic()
+        if request.headers.get("Host") not in (address, address + ":80"):
+            return Redirect(request, f"http://{address}/")
+        return Response(request, get_page("setup.html"), content_type="text/html")
+
+    @server.route("/api/wifi", methods=["GET"])
+    def setup_progress(request):
+        last_request[0] = time.monotonic()
+        if progress["status"] == "connected":
+            progress["seen"] = True
+        return Response(request, json.dumps(progress), content_type="application/json")
+
+    @server.route("/api/wifi", methods=["POST"])
+    def setup_choose(request):
+        last_request[0] = time.monotonic()
+        origin = request.headers.get("Origin")
+        if request.headers.get("Host") not in (address, address + ":80") or origin not in (None, f"http://{address}"):
+            return json_error(request, "Use the board's own address", FORBIDDEN_403)
+        try:
+            data = json.loads(request.body.decode("utf-8"))
+            name, password = data["ssid"], data["password"]
+            if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 32:
+                raise ValueError("Choose a network")
+            if not isinstance(password, str) or (password and not 8 <= len(password.encode("utf-8")) <= 64):
+                raise ValueError("A WiFi password has 8 to 63 characters")
+        except ValueError as e:
+            return json_error(request, str(e) or "Not understood", BAD_REQUEST_400)
+        except Exception:
+            return json_error(request, "Choose a network", BAD_REQUEST_400)
+        chosen[:] = [name, password]
+        progress["status"] = "connecting"
+        progress["message"] = ""
+        return Response(request, json.dumps(progress), content_type="application/json")
+
+    @server.route("/....")
+    def setup_other(request):
+        """Phones test for internet by opening some page; send them to ours."""
+        return Redirect(request, f"http://{address}/")
+
+    server.start(address, 80)
+    dns = None
+    try:
+        dns = pool.socket(pool.AF_INET, pool.SOCK_DGRAM)
+        dns.settimeout(0)
+        dns.bind((address, 53))
+    except Exception as e:
+        print(f"The setup page won't open by itself: {e}")
+        dns = None
+    question = bytearray(512)
+    shown = None
+    connected_at = None
+    try:
+        while True:
+            # First how to join, then (for phones that don't open the page) where to go
+            part = int(time.monotonic()) % 12 < 8
+            if part != shown and connected_at is None:
+                shown = part
+                if part:
+                    display_message(["Join WiFi", hotspot, "Password", hotspot_password], [6, 21, 40, 55])
+                else:
+                    numbers = address.split(".")
+                    display_message(["Then open", f"{numbers[0]}.{numbers[1]}.", f"{numbers[2]}.{numbers[3]}"], [6, 27, 42])
+            if dns:
+                try:
+                    size, sender = dns.recvfrom_into(question)
+                    dns.sendto(dns_reply(memoryview(question)[:size], address), sender)
+                except OSError:
+                    pass  # no question waiting
+                except Exception as e:
+                    print(f"Odd DNS question ignored: {e}")
+            try:
+                server.poll()
+            except Exception as e:
+                print(f"Setup page error: {e}")
+            now = time.monotonic()
+            if connected_at is not None:
+                # Give the phone a moment to show that it worked
+                if now - connected_at > (3 if progress.get("seen") else 15):
+                    return
+            elif chosen:
+                name, password = chosen
+                chosen.clear()
+                display_message(["Connecting"], [24])
+                shown = None
+                try:
+                    wifi.radio.connect(name, password)
+                    saved["ssid"], saved["password"] = name, password
+                    progress["saved"] = save_all()
+                    progress["address"] = str(wifi.radio.ipv4_address)
+                    progress["status"] = "connected"
+                    connected_at = time.monotonic()
+                    display_message(["Connected"], [24])
+                except Exception as e:
+                    log_error(f"WiFi setup, connect to {name} failed: {e}")
+                    progress["status"] = "failed"
+                    progress["message"] = wifi_problem(e)
+                last_request[0] = time.monotonic()
+            elif saved_networks() and now - last_request[0] > SETUP_RETRY:
+                if connect_saved_wifi():
+                    return
+                last_request[0] = time.monotonic()
+            time.sleep(0.02)
+    finally:
+        if dns:
+            dns.close()
+        try:
+            server.stop()
+        except Exception as e:
+            print(f"Setup page stop failed (continuing): {e}")
+        wifi.radio.stop_ap()
+
 # ========= Startup =========
 display_message(["Connecting"], [24])
-print(f"System time at startup: {time.localtime()}")
+print(f"CryptoTicker {VERSION}")
 
-try:
-    print("Scanning for available WiFi networks...")
-    networks = wifi.radio.start_scanning_networks()
-    available_networks = [network.ssid for network in networks]
-    wifi.radio.stop_scanning_networks()
-    print(f"Available networks: {available_networks}")
-except Exception as e:
-    print(f"WiFi scan failed: {e}")
+if microcontroller.nvm[UPDATE_FLAG] == 2:
+    update_after_restart()
 
-if ensure_network():
-    ip_parts = str(wifi.radio.ipv4_address).split(".")
-    display_message(["IP", f"{ip_parts[0]}.{ip_parts[1]}", f"{ip_parts[2]}.{ip_parts[3]}"], [8, 24, 40])
-    time.sleep(5)
-    display_message(["Loading"], [24])
-else:
-    # Not fatal any more: the main loop keeps retrying until WiFi is back
-    print("Failed to connect to WiFi, will keep retrying")
-    display_message(["No WiFi", "Retrying"], [16, 32])
+while not ensure_network():
+    # A router that is still starting up gets a few chances before the hotspot
+    if saved_networks():
+        display_message(["No WiFi", "Retrying"], [16, 32])
+        time.sleep(10)
+        if ensure_network():
+            break
+        time.sleep(20)
+        if ensure_network():
+            break
+    if HTTPSERVER_AVAILABLE:
+        try:
+            run_wifi_setup()
+        except Exception as e:
+            log_error(f"WiFi setup failed: {e}")
+            time.sleep(5)
+
+ip_parts = str(wifi.radio.ipv4_address).split(".")
+display_message(["Dashboard", f"{ip_parts[0]}.{ip_parts[1]}.", f"{ip_parts[2]}.{ip_parts[3]}"], [8, 27, 42])
+wait_and_poll(8)
+display_message(["Loading"], [24])
 
 # ========= Main Loop (Data Fetch & Display Update) =========
 while True:
@@ -1091,7 +1782,8 @@ while True:
             # is due (a new coin, or one over an hour old). Then show this coin
             # for the rest of its time, polling the web server meanwhile.
             # A dashboard Refresh cuts the wait short so the fetch starts now.
-            download_one_due_graph()
+            if not download_one_due_graph() and time.monotonic() >= next_update_check:
+                check_for_update()
             wait_for_coin_turn()
             print(f"Finished displaying {last_shown_sym}. Cycling to the next coin...")
             if refresh_requested or time.monotonic() >= next_fetch_at:
