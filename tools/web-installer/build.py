@@ -4,10 +4,19 @@ a computer, not on the board (Python 3.11 or newer, nothing else to install):
 
     python tools/web-installer/build.py
 
-It packs the files in this folder together with CircuitPython and writes the page to
-docs/install. GitHub Pages publishes that folder at
-https://mjd19994.github.io/CryptoTicker/install/ once it is pushed. Run it again and
-commit docs/install for every release, or the page keeps installing the old version.
+It packs the files in this folder together with CircuitPython into docs/install.
+GitHub Pages serves the page itself at https://mjd19994.github.io/CryptoTicker/install/
+and the page offers two versions:
+
+  Stable  docs/install as it was in the latest published release (its v<version> tag)
+  Beta    docs/install as it is on the testing branch now
+
+So run this and commit docs/install before every release, and whenever testing has
+something worth trying. Until then the beta stays as it was.
+
+Beta versions add a fourth number to the last release: 1.0.0.1, 1.0.0.2 and so on.
+Tickers then see the next release (1.0.1 or 1.1.0) as newer and offer it under
+Settings > Updates. With the same number they wouldn't.
 
 To look at the page before pushing it:  python tools/web-installer/build.py --serve
 """
@@ -30,12 +39,10 @@ import fatimage
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
-# Change these together, after testing the new version on a real board.
-CIRCUITPYTHON = "11.0.1"
+# Change these only after testing the new version on a real board, WiFi setup included.
+# 11.0.1 restarted over and over there during the hotspot setup (December 2026).
+CIRCUITPYTHON = "10.1.3"
 TINYUF2 = "0.36.0"
-
-# Shows "Test version, not released yet" at the top of the page. Set to False to remove it.
-TEST_VERSION = True
 CIRCUITPYTHON_URL = (
     "https://downloads.circuitpython.org/bin/adafruit_matrixportal_s3/en_US/"
     "adafruit-circuitpython-adafruit_matrixportal_s3-en_US-{}.bin"
@@ -195,9 +202,6 @@ def main():
     shutil.copytree(HERE / "page", site)
     (site / "template.html").unlink()
     page = (HERE / "page" / "template.html").read_text(encoding="utf-8")
-    page = page.replace("{{VERSION}}", version).replace("{{CIRCUITPYTHON}}", CIRCUITPYTHON)
-    if not TEST_VERSION:
-        page = re.sub(r"<p class=\"test\">.*?</p>\n", "", page)
     (site / "index.html").write_text(page, encoding="utf-8", newline="\n")
     # A new folder name per build, so browsers never mix old and new files.
     digest = hashlib.sha256(b"".join(data for _, data in parts.values())).hexdigest()[:10]
@@ -208,6 +212,7 @@ def main():
     manifest = {
         "name": "CryptoTicker",
         "version": version,
+        "circuitpython": CIRCUITPYTHON,  # shown on the page
         "new_install_prompt_erase": False,  # always a clean install
         "new_install_improv_wait_time": 0,  # WiFi is set up from a phone instead
         "builds": [{

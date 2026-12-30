@@ -15,7 +15,7 @@ import storage
 import microcontroller
 
 UPDATE_LIST = "update_files.txt"
-FLAG = len(microcontroller.nvm) - 1  # last byte of the board's memory: 1 = update asked for, 2 = drive is open
+FLAG = len(microcontroller.nvm) - 1  # last byte of the board's memory: 1 = update asked for, 2 = drive is open, 255 = neither
 
 
 def put_in_place():
@@ -46,6 +46,6 @@ try:
         storage.remount("/", readonly=False)
         microcontroller.nvm[FLAG] = 2
     elif flag == 2:
-        microcontroller.nvm[FLAG] = 0
+        microcontroller.nvm[FLAG] = 255
 except Exception as e:  # never keep the ticker from starting
     print("Update step failed:", e)

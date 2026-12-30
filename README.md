@@ -27,7 +27,7 @@ Then follow Adafruit's guide to [connect the panel's power and plug the board in
 
 ## Install
 
-1. **Install CircuitPython 11.0.1** with [Adafruit's guide](https://learn.adafruit.com/adafruit-matrixportal-s3/install-circuitpython). The ticker was tested on 11.0.1 and 10.1.3. Afterwards a drive called `CIRCUITPY` appears on your computer.
+1. **Install CircuitPython 10.1.3** with [Adafruit's guide](https://learn.adafruit.com/adafruit-matrixportal-s3/install-circuitpython). Where the guide has you download the newest version, use [this 10.1.3 file](https://downloads.circuitpython.org/bin/adafruit_matrixportal_s3/en_US/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.1.3.uf2) instead. **Don't use 11.0.1 for now:** the board kept restarting there during the WiFi setup. Afterwards a drive called `CIRCUITPY` appears on your computer.
 2. **Download `CryptoTicker-<version>.zip`** from the [latest release](https://github.com/MJD19994/CryptoTicker/releases/latest) and unzip it.
 3. **Copy everything in it to the `CIRCUITPY` drive**, replacing what is there. The libraries are included.
 4. **Press the reset button** on the board.
@@ -73,7 +73,7 @@ No, but a free one makes prices more reliable, because without one you share Coi
 
 The ticker asks GitHub once a day whether there is a new version. Open **Settings > Updates** to see it, and press **Install** when it suits you. It downloads and checks everything first, so a lost connection leaves the version you have in place. Your coins, settings and WiFi stay. Keep the ticker plugged in until it is back.
 
-If an update needs a newer CircuitPython, the page says so. Install that as in step 1 above; you only need to do the WiFi setup again if the ticker asks for it.
+If an update needs a newer CircuitPython, the page says so. Don't move to a newer one otherwise. Install it as in step 1 above; you only need to do the WiFi setup again if the ticker asks for it.
 
 ## When something is wrong
 
@@ -92,7 +92,7 @@ For anything else, open an [issue](https://github.com/MJD19994/CryptoTicker/issu
 
 ## Advanced
 
-**`coin_config.txt`** holds the coins a new ticker starts with, one `SYMBOL, coingecko_id` per line. If you edit it later, it replaces the coins from the dashboard.
+**`coin_config.txt`** holds the coins a new ticker starts with, one `SYMBOL, coingecko_id` per line. If you edit it later, press reset, and it replaces the coins from the dashboard.
 
 **Two tickers** on one network: remove the `#` from `TICKER_NAME` in `settings.toml` and give each its own name.
 

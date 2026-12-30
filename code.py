@@ -17,6 +17,7 @@ import binascii
 import hashlib
 import microcontroller
 import storage
+import supervisor
 from adafruit_ntp import NTP
 from adafruit_display_text import label
 from adafruit_display_shapes.line import Line
@@ -35,6 +36,13 @@ except ImportError:
 
 VERSION = "1.0.0"  # shown at the bottom of the dashboard
 
+# CircuitPython normally restarts this file whenever a computer writes to the
+# drive. Windows does that by itself on a newly made drive, which would cut off
+# the WiFi setup. After changing a file, press the reset button.
+supervisor.runtime.autoreload = False
+started_by = f"{supervisor.runtime.run_reason}, {microcontroller.cpu.reset_reason}"  # see /api/log
+print(f"Started by: {started_by}")
+
 # ========= Global Configuration and Variables =========
 DATA_RANGE_DAYS = 30         # Historical data range in days
 GRAPH_HEIGHT = 32            # Graph vertical scaling (32 pixels high)
@@ -48,6 +56,9 @@ MIN_REFRESH_INTERVAL = 60    # Dashboard "Refresh" won't refetch more often than
 COINS_FILE = "coin_config.txt"  # Which coins to track, until they are changed on the dashboard
 BACKUP_FILE = "saved.json"      # Only used if the board's own memory can't be written, see save_all()
 UPDATE_CHECK_INTERVAL = 86400   # Look for a new version once a day
+SETUP_PASSWORD_TIME = 40     # During phone setup, show the hotspot's name and password this long,
+SETUP_ADDRESS_TIME = 5       # then the page's address this long. Once a phone has joined, it's
+SETUP_JOINED_TIMES = (5, 20) # the address that matters: these are the two times from then on
 SETUP_RETRY = 180            # During phone setup, try the saved WiFi again after this many quiet seconds
 
 # Settings that can be changed on the dashboard's Settings page. These are the
@@ -133,6 +144,11 @@ def write_nvm(text):
         if len(data) >= len(nvm):  # the last byte is the update flag, see boot.py
             print(f"Too much to save: {len(data)} bytes, room for {len(nvm) - 1}")
             return False
+        if bytes(nvm[0:4]) != NVM_MARK or nvm[len(nvm) - 1] == 0:
+            # First save: no update is waiting. This must not be 0, because
+            # CircuitPython 11 leaves zeros at the end out of its copy, and 10
+            # then reads and writes past the end of that shorter copy.
+            nvm[len(nvm) - 1] = 255
         nvm[0:len(data)] = data  # one assignment, because each one rewrites the flash
         return bytes(nvm[0:len(data)]) == data
     except Exception as e:
@@ -649,7 +665,7 @@ def setup_web_server():
         @own_address_only
         def api_log(request):
             """The most recent problems, to help find out what went wrong."""
-            return Response(request, json.dumps({"version": VERSION, "errors": recent_errors}),
+            return Response(request, json.dumps({"version": VERSION, "started_by": started_by, "errors": recent_errors}),
                             content_type='application/json')
 
         @web_server.route("/api/coins", methods=["GET"])
@@ -1270,7 +1286,7 @@ def install_update():
 
 def update_after_restart():
     """Second half of the dashboard's Install button. Always ends in a restart."""
-    microcontroller.nvm[UPDATE_FLAG] = 0  # one try, so a problem can't repeat forever
+    microcontroller.nvm[UPDATE_FLAG] = 255  # one try, so a problem can't repeat forever
     display_message(["Updating"], [24])
     try:
         for leftover in (UPDATE_LIST + ".tmp",):
@@ -1569,7 +1585,12 @@ def run_wifi_setup():
     make_pool()
     networks = scan_networks()
     hotspot = "Ticker-" + ("%02X%02X" % tuple(wifi.radio.mac_address[-2:]))[-3:]  # 10 characters fit the panel
-    hotspot_password = new_hotspot_password()
+    # Every setup gets its own random password, but it stays the same until the
+    # board is online, so a restart doesn't throw out someone who is typing it
+    if not saved.get("hotspot_password"):
+        saved["hotspot_password"] = new_hotspot_password()
+        save_all()
+    hotspot_password = saved["hotspot_password"]
     wifi.radio.start_ap(hotspot, hotspot_password)
     try:
         wifi.radio.start_dhcp_ap()  # hands addresses to phones
@@ -1640,15 +1661,28 @@ def run_wifi_setup():
         print(f"The setup page won't open by itself: {e}")
         dns = None
     question = bytearray(512)
-    shown = None
+    phone_seen = None   # when a phone on the hotspot last looked up a name
+    was_joined = None   # None = draw the screen again
+    show_password = True
+    next_screen = 0
+    setup_began = time.monotonic()
+    next_note = setup_began
     connected_at = None
     try:
         while True:
-            # First how to join, then (for phones that don't open the page) where to go
-            part = int(time.monotonic()) % 12 < 8
-            if part != shown and connected_at is None:
-                shown = part
-                if part:
+            if time.monotonic() >= next_note:
+                # If the board ever stops here, the console shows when, and why it started
+                next_note += 10
+                print(f"WiFi setup: {int(time.monotonic() - setup_began)} s, free memory {gc.mem_free()}, started by {started_by}")
+            # How to join, and (for phones that don't open the page) where to go
+            now = time.monotonic()
+            joined = phone_seen is not None and now - phone_seen < 60
+            if connected_at is None and (joined != was_joined or now >= next_screen):
+                show_password = not show_password if joined == was_joined else not joined
+                was_joined = joined
+                times = SETUP_JOINED_TIMES if joined else (SETUP_PASSWORD_TIME, SETUP_ADDRESS_TIME)
+                next_screen = now + times[0 if show_password else 1]
+                if show_password:
                     display_message(["Join WiFi", hotspot, "Password", hotspot_password], [6, 21, 40, 55])
                 else:
                     numbers = address.split(".")
@@ -1656,6 +1690,7 @@ def run_wifi_setup():
             if dns:
                 try:
                     size, sender = dns.recvfrom_into(question)
+                    phone_seen = now
                     dns.sendto(dns_reply(memoryview(question)[:size], address), sender)
                 except OSError:
                     pass  # no question waiting
@@ -1674,7 +1709,7 @@ def run_wifi_setup():
                 name, password = chosen
                 chosen.clear()
                 display_message(["Connecting"], [24])
-                shown = None
+                was_joined = None
                 try:
                     wifi.radio.connect(name, password)
                     saved["ssid"], saved["password"] = name, password
@@ -1706,7 +1741,7 @@ def run_wifi_setup():
 display_message(["Connecting"], [24])
 print(f"CryptoTicker {VERSION}")
 
-if microcontroller.nvm[UPDATE_FLAG] == 2:
+if microcontroller.nvm[UPDATE_FLAG] == 2 and bytes(microcontroller.nvm[0:4]) == NVM_MARK:
     update_after_restart()
 
 while not ensure_network():
@@ -1725,6 +1760,9 @@ while not ensure_network():
         except Exception as e:
             log_error(f"WiFi setup failed: {e}")
             time.sleep(5)
+
+if saved.pop("hotspot_password", None):
+    save_all()  # online now, so the next setup gets a new password
 
 ip_parts = str(wifi.radio.ipv4_address).split(".")
 display_message(["Dashboard", f"{ip_parts[0]}.{ip_parts[1]}.", f"{ip_parts[2]}.{ip_parts[3]}"], [8, 27, 42])
