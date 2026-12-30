@@ -1,15 +1,18 @@
-# SPDX-FileCopyrightText: 2023 Adafruit Industries
+# You don't need to change anything here. When the ticker has no WiFi yet, it
+# starts its own hotspot and the panel shows how to set it up from your phone.
 #
-# SPDX-License-Identifier: MIT
+# To use one of the options below, remove the # in front of it, fill in your own
+# value, save the file and restart the ticker.
 
-# This is where you store the credentials necessary for your code.
-# The associated demo only requires WiFi, but you can include any
-# credentials here, such as Adafruit IO username and key, etc.
-CIRCUITPY_WIFI_SSID = "YOURWIFINETWORKSSID"
-CIRCUITPY_WIFI_PASSWORD = "YOURNETWORKPASSWORD"
+# WiFi, if you'd rather type it here than use your phone:
+# CIRCUITPY_WIFI_SSID = "Your WiFi SSID"
+# CIRCUITPY_WIFI_PASSWORD = "Your WiFi Password"
 
-# To enable modifying files from the web. Change this too!
-# Leave the User field blank in the browser.
-CIRCUITPY_WEB_API_PASSWORD="passw0rd"
+# A name of its own for a second ticker, which is then at http://<name>.local
+# TICKER_NAME = "cryptoticker"
 
-CIRCUITPY_WEB_API_PORT=8080
+# CircuitPython's file manager, at http://<ticker's IP address>:8080. It needs the
+# WiFi lines above too. Anyone who knows the password can read every file on the
+# ticker, including those WiFi lines, so choose a good one that you don't use elsewhere.
+# CIRCUITPY_WEB_API_PASSWORD = "choose your own"
+# CIRCUITPY_WEB_API_PORT = 8080

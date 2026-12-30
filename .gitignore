@@ -33,3 +33,13 @@ error_log.txt
 boot_out.txt
 
 # Adafruit libraries are now cleaned to essentials only
+
+# Made by the ticker or by tools/make_release.py
+saved.json
+update_files.txt
+*.new
+dist/
+
+# The install page is published from here
+!docs/install/index.html
+__pycache__/

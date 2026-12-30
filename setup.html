@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Set up CryptoTicker</title>
+<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+    margin: 0 auto; padding: 24px 16px; max-width: 440px; background: #15181b; color: #edeff1;
+    font: 16px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+h1 { margin: 0 0 4px; font-size: 22px; }
+p { margin: 0 0 20px; }
+.muted { color: #a3abb3; }
+label { display: block; margin-bottom: 16px; font-size: 14px; color: #c3c9cf; }
+select, input[type=text], input[type=password] {
+    display: block; width: 100%; min-height: 48px; margin-top: 4px; padding: 0 14px; font-size: 16px;
+    border: 1px solid #59626b; border-radius: 8px; background: #1e2226; color: #edeff1;
+}
+label.show { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-top: -8px; }
+input[type=checkbox] { width: 20px; height: 20px; accent-color: #ffb224; }
+button {
+    width: 100%; min-height: 48px; border: 0; border-radius: 8px; background: #ffb224; color: #15181b;
+    font: inherit; font-weight: 600;
+}
+button:disabled { opacity: .45; }
+:focus-visible { outline: 2px solid #ffb224; outline-offset: 2px; }
+#status { padding: 12px 16px; border-radius: 8px; background: #2e343a; }
+#status.ok { background: #1d3a28; color: #b9f0c8; }
+#status.bad { background: #472421; color: #ffd0ca; }
+</style>
+</head>
+<body>
+<h1>Set up CryptoTicker</h1>
+<p class="muted">Choose the WiFi network your ticker should use.</p>
+<div role="status"><p id="status" hidden></p></div>
+<form id="form">
+    <label>Network
+        <select id="network"></select>
+    </label>
+    <label id="other-label" hidden>Network name
+        <input type="text" id="other" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false">
+    </label>
+    <label>Password
+        <input type="password" id="password" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false">
+    </label>
+    <label class="show"><input type="checkbox" id="show"> Show password</label>
+    <button id="connect">Connect</button>
+</form>
+<p class="muted" style="margin-top:20px">The ticker can only use 2.4 GHz WiFi. If your network is missing, choose &ldquo;Other network&rdquo;.</p>
+
+<script>
+const $ = id => document.getElementById(id);
+let trying = false;
+let timer;
+
+function say(text, kind = '') {
+    $('status').textContent = text;
+    $('status').className = kind;
+    $('status').hidden = !text;
+}
+
+function lock(on) {
+    trying = on;
+    $('connect').disabled = on;
+}
+
+function showNetworks(names) {
+    const picked = $('network').value;
+    const options = names.map(name => new Option(name, 'n:' + name));
+    $('network').replaceChildren(...options, new Option('Other network\u2026', 'other'));
+    if (picked) $('network').value = picked;
+    showOther();
+}
+
+function showOther() {
+    $('other-label').hidden = $('network').value !== 'other';
+}
+
+function showProgress(data) {
+    if (data.status === 'connected') {
+        $('form').hidden = true;
+        trying = false;
+        say(`Connected! Your ticker is starting. Go back to your normal WiFi, then open http://cryptoticker.local or http://${data.address}`
+            + (data.saved ? '' : " Careful: the board couldn't save this, so it will ask again after a restart."), data.saved ? 'ok' : 'bad');
+    } else if (data.status === 'failed' && trying) {
+        lock(false);
+        say(data.message, 'bad');
+    }
+}
+
+// Also tells the ticker that somebody is still busy here
+async function poll() {
+    try {
+        const data = await (await fetch('/api/wifi')).json();
+        if (!$('network').options.length) showNetworks(data.networks);
+        showProgress(data);
+        if (data.status === 'connected') return;
+    } catch (error) {
+        // The hotspot can drop for a moment while the ticker tries your network
+    }
+    clearTimeout(timer);
+    timer = setTimeout(poll, trying ? 1500 : 10000);
+}
+
+$('network').addEventListener('change', showOther);
+$('show').addEventListener('change', () => { $('password').type = $('show').checked ? 'text' : 'password'; });
+$('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const ssid = $('network').value === 'other' ? $('other').value : $('network').value.slice(2);
+    if (!ssid) { say('Type the name of your network.', 'bad'); return; }
+    lock(true);
+    say('Connecting. This can take half a minute. If this page stops working, look at the panel: '
+        + 'it shows the address of your dashboard when it worked, or starts over if it didn\'t.');
+    try {
+        const response = await fetch('/api/wifi', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ssid, password: $('password').value })
+        });
+        const data = await response.json();
+        if (!response.ok) { lock(false); say(data.message, 'bad'); return; }
+    } catch (error) {
+        lock(false);
+        say("Can't reach the ticker. Check that your phone is still on its WiFi.", 'bad');
+        return;
+    }
+    clearTimeout(timer);
+    poll();
+});
+
+showOther();
+poll();
+</script>
+</body>
+</html>

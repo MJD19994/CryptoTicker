@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Install CryptoTicker</title>
+<meta name="description" content="Set up a CryptoTicker on a new Adafruit Matrix Portal S3 from your browser.">
+<script type="module" src="esp-web-tools/install-button.js"></script>
+<style>
+:root {
+    color-scheme: dark;
+    --bg: #15181b; --card: #1e2226; --line: #2e343a; --edge: #3a4148;
+    --text: #edeff1; --muted: #a3abb3; --accent: #ffb224;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+    margin: 0; padding: 32px 16px 48px; background: var(--bg); color: var(--text);
+    font: 17px/1.55 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+.wrap { max-width: 640px; margin: 0 auto; }
+h1, h2, p, ol, ul { margin: 0; }
+h1 { font-size: 30px; line-height: 1.2; }
+h2 { font-size: 20px; line-height: 1.3; margin-bottom: 8px; }
+a { color: var(--accent); }
+.intro { margin-top: 10px; color: var(--muted); }
+.note { margin-top: 20px; padding: 14px 16px; border-radius: 8px; background: #472421; color: #ffe1dd; }
+section { margin-top: 36px; }
+ol, ul { padding-left: 24px; }
+li + li { margin-top: 6px; }
+section > * + p, section > * + ol, section > * + ul { margin-top: 10px; }
+.muted { color: var(--muted); font-size: 15px; }
+kbd { padding: 1px 7px; border: 1px solid var(--edge); border-radius: 5px; background: var(--card); font: inherit; font-size: 15px; }
+button {
+    min-height: 52px; padding: 0 28px; border: 0; border-radius: 8px; background: var(--accent);
+    color: var(--bg); font: inherit; font-weight: 700; cursor: pointer;
+}
+button:hover { background: #ffc558; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+fieldset { margin: 0; padding: 0; border: 0; }
+legend { padding: 0; font-size: 20px; font-weight: 700; line-height: 1.3; }
+.choice { display: flex; gap: 14px; margin-top: 12px; padding: 14px 16px; border: 2px solid var(--edge); border-radius: 8px; background: var(--card); cursor: pointer; }
+.choice:has(:checked) { border-color: var(--accent); }
+.choice:has(:disabled) { opacity: .6; cursor: default; }
+.choice:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.choice input { flex: none; width: 20px; height: 20px; margin: 3px 0 0; accent-color: var(--accent); }
+.choice span { display: block; }
+button:disabled { background: var(--line); color: var(--muted); cursor: default; }
+esp-web-install-button { display: block; margin-top: 16px; }
+details { margin-top: 12px; padding: 12px 16px; border-radius: 8px; background: var(--card); }
+summary { cursor: pointer; font-weight: 600; }
+details p, details ul { margin-top: 8px; }
+footer { margin-top: 44px; padding-top: 16px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Install CryptoTicker</h1>
+<p class="intro">Puts CryptoTicker on a new Adafruit Matrix Portal S3. You need a computer with an up-to-date Chrome, Edge or Firefox, and a USB-C cable that carries data.</p>
+<p class="note"><b>This erases the board.</b> If it already runs CryptoTicker, you'd lose its WiFi details, coins and settings. To update one, use its dashboard instead: see "Updating a ticker that already works" below.</p>
+
+<section>
+<fieldset>
+<legend>1. Choose a version</legend>
+<label class="choice"><input type="radio" name="version" value="stable" disabled>
+<span><b>Stable</b> <span id="stable" class="muted" role="status">Looking for the latest version&hellip;</span></span></label>
+<label class="choice"><input type="radio" name="version" value="beta" disabled>
+<span><b>Beta</b> <span id="beta" class="muted" role="status">Looking for the latest version&hellip;</span></span></label>
+</fieldset>
+</section>
+
+<section>
+<h2>2. Get the board ready</h2>
+<ol>
+<li>Unplug the board from everything, including the panel's power supply.</li>
+<li>Plug it into your computer with the USB-C cable.</li>
+<li>Hold down <kbd>BOOT</kbd>, press and let go of <kbd>RESET</kbd>, then let go of <kbd>BOOT</kbd>. Nothing appears on the computer, and that's normal.</li>
+</ol>
+</section>
+
+<section>
+<h2>3. Install</h2>
+<p>Click Install and pick the board from the list. It's usually called "USB JTAG/serial debug unit" or "ESP32-S3". Leave the board plugged in until it says it's finished.</p>
+<esp-web-install-button>
+<button slot="activate" disabled>Choose a version first</button>
+<p class="note" slot="unsupported">This browser can't talk to the board. Open this page in Chrome, Edge or Firefox on a Windows, Mac or Linux computer. Safari, iPhones and iPads don't work.</p>
+<p class="note" slot="not-allowed">Installing only works when this page's address starts with https.</p>
+</esp-web-install-button>
+</section>
+
+<section>
+<h2>4. Connect it to your WiFi</h2>
+<ol>
+<li>Unplug the board from the computer.</li>
+<li>Connect it to the panel and the panel's power supply.</li>
+<li>The panel shows the name and password of the ticker's own hotspot. Join it with your phone and enter your WiFi details.</li>
+</ol>
+</section>
+
+<section>
+<h2>If something goes wrong</h2>
+<details><summary>The board isn't in the list</summary>
+<ul><li>Repeat the BOOT and RESET step, then click Install again.</li><li>Try another cable. Many USB-C cables only charge.</li><li>On Linux, your account may need permission to use serial ports.</li></ul></details>
+<details><summary>The install stops partway</summary>
+<p>Start again from step 2. A half-finished install can't damage the board.</p></details>
+<details><summary>Nothing shows on the panel afterwards</summary>
+<ul><li>Press <kbd>RESET</kbd> once.</li><li>A 64x64 panel needs the "Address E" solder jumper closed on the back of the board. <a href="https://learn.adafruit.com/adafruit-matrixportal-s3/prep-the-matrixportal">Adafruit shows how</a>.</li></ul></details>
+<details><summary>Updating a ticker that already works</summary>
+<p>Don't use this page. Open the ticker's dashboard, go to <b>Settings &gt; Updates</b> and press Install. Your WiFi details, coins and settings stay as they are.</p></details>
+</section>
+
+<footer class="muted">Installs CircuitPython<span id="python"></span> and the files from <a href="https://github.com/MJD19994/CryptoTicker">the CryptoTicker project</a>. Only for the Matrix Portal S3. <a href="licenses.txt">Licenses</a></footer>
+</div>
+<script>
+const REPO = 'MJD19994/CryptoTicker';
+const local = location.hostname === 'localhost';   // build.py --serve shows its own files as the beta
+const found = {};
+const at = ref => `https://raw.githubusercontent.com/${REPO}/${ref}/docs/install/manifest.json`;
+const input = kind => document.querySelector(`input[value=${kind}]`);
+const say = (kind, text) => { document.getElementById(kind).textContent = text; };
+
+async function load(kind, url) {
+    const reply = await fetch(url, { cache: 'no-cache' });
+    if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+    found[kind] = { url, ...await reply.json() };
+}
+
+async function loadStable() {
+    const reply = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`);
+    if (reply.status === 404) return;   // nothing released yet
+    if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
+    await load('stable', at(encodeURIComponent((await reply.json()).tag_name)));
+}
+
+// "1.0.0.2" is newer than "1.0.0" and older than "1.0.1"
+function isNewer(a, b) {
+    const [x, y] = [a, b].map(v => v.split('.').map(Number));
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        if ((x[i] ?? -1) !== (y[i] ?? -1)) return (x[i] ?? -1) > (y[i] ?? -1);
+    }
+    return false;
+}
+
+function choose() {
+    const kind = document.querySelector('input[name=version]:checked')?.value;
+    if (!kind) return;
+    const { url, version, circuitpython } = found[kind];
+    document.querySelector('esp-web-install-button').manifest = url;
+    const button = document.querySelector('[slot=activate]');
+    button.disabled = false;
+    button.textContent = `Install CryptoTicker ${version}${kind === 'beta' ? ' beta' : ''}`;
+    document.getElementById('python').textContent = circuitpython ? ` ${circuitpython}` : '';
+}
+
+const FAILED = "Couldn't load it from GitHub. Reload this page to try again.";
+Promise.allSettled([loadStable(), load('beta', local ? 'manifest.json' : at('testing'))]).then(([stable, beta]) => {
+    if (found.stable) {
+        say('stable', `Version ${found.stable.version}. Best for most people.`);
+        input('stable').disabled = false;
+        input('stable').checked = true;
+    } else {
+        say('stable', stable.status === 'rejected' ? FAILED : 'Not released yet.');
+    }
+    if (!found.beta) {
+        say('beta', FAILED);
+    } else if (found.stable && !isNewer(found.beta.version, found.stable.version)) {
+        say('beta', 'There is no beta at the moment. Stable is the newest version.');
+    } else {
+        // Only a beta number (four parts) makes the ticker see the next release as newer
+        const moves = found.beta.version.split('.').length > 3;
+        say('beta', `Version ${found.beta.version}. Less tested, so expect some problems.${moves ? ' The dashboard offers the next stable version when it comes out.' : ''}`);
+        input('beta').disabled = false;
+    }
+    choose();
+});
+document.querySelector('fieldset').addEventListener('change', choose);
+</script>
+</body>
+</html>

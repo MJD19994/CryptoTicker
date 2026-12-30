@@ -1,0 +1,8 @@
+This page installs or uses:
+
+CryptoTicker     MIT         https://github.com/MJD19994/CryptoTicker
+CircuitPython    MIT         https://github.com/adafruit/circuitpython
+TinyUF2          MIT         https://github.com/adafruit/tinyuf2
+Adafruit CircuitPython libraries  MIT  https://github.com/adafruit/Adafruit_CircuitPython_Bundle
+ESP Web Tools    Apache-2.0  https://github.com/esphome/esp-web-tools
+                             (full text: esp-web-tools/LICENSE)
