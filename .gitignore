@@ -39,3 +39,7 @@ saved.json
 update_files.txt
 *.new
 dist/
+
+# The install page is published from here
+!docs/install/index.html
+__pycache__/

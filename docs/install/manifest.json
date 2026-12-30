@@ -1,0 +1,33 @@
+{
+  "name": "CryptoTicker",
+  "version": "1.0.0",
+  "new_install_prompt_erase": false,
+  "new_install_improv_wait_time": 0,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "firmware/52cf1da0a7/bootloader.bin",
+          "offset": 0
+        },
+        {
+          "path": "firmware/52cf1da0a7/boot-selector.bin",
+          "offset": 57344
+        },
+        {
+          "path": "firmware/52cf1da0a7/circuitpython.bin",
+          "offset": 65536
+        },
+        {
+          "path": "firmware/52cf1da0a7/uf2.bin",
+          "offset": 4259840
+        },
+        {
+          "path": "firmware/52cf1da0a7/drive.bin",
+          "offset": 4521984
+        }
+      ]
+    }
+  ]
+}
