@@ -46,6 +46,7 @@ latest_history = {}          # Holds historical data per coin
 last_displayed_graphs = {}   # Cache for display groups per coin
 last_fetched_time = -fetch_interval  # makes the first loop fetch immediately
 last_price_fetch_ok = None   # monotonic time of the last successful price fetch
+last_price_fetch_attempt = None  # monotonic time of the last price fetch, worked or not
 fetch_count = 0              # bumps after every price fetch attempt; the dashboard watches it
 fetch_ok = False             # whether the most recent price fetch worked
 refresh_requested = False    # set by the dashboard's Refresh button
@@ -252,13 +253,15 @@ def setup_web_server():
             global refresh_requested
             if requests is None:
                 return json_error(request, "No network connection", SERVICE_UNAVAILABLE_503)
-            if last_price_fetch_ok is not None:
-                age = time.monotonic() - last_price_fetch_ok
+            # Throttle on the last attempt, not the last success, so pressing
+            # Refresh while CoinGecko is failing can't trigger back-to-back fetches
+            if last_price_fetch_attempt is not None:
+                age = time.monotonic() - last_price_fetch_attempt
                 if age < MIN_REFRESH_INTERVAL:
                     # Too soon: CoinGecko's free API rate-limits quickly
                     response_json = json.dumps({
                         "status": "success", "queued": False, "fetch_count": fetch_count,
-                        "message": f"Prices are only {int(age)} s old",
+                        "message": f"Prices were checked {int(age)} s ago",
                     })
                     return Response(request, response_json, content_type='application/json')
             refresh_requested = True
@@ -786,6 +789,7 @@ while True:
                 last_price_fetch_ok = time.monotonic()
                 fetch_ok = True
             fetch_count += 1  # lets the dashboard see that the fetch finished
+            last_price_fetch_attempt = time.monotonic()
             # A Refresh pressed while this fetch was waiting out a rate limit is
             # answered by this fetch; don't immediately start another one
             refresh_requested = False
